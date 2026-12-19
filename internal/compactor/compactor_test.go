@@ -556,3 +556,82 @@ func TestStructuredPlanUpdateAndMaxItemsCap(t *testing.T) {
 		t.Fatalf("expected English 'decided' signal in decisions: %v", h.KeyDecisionsAndConstraints)
 	}
 }
+
+func TestMultilineDataRaceErrorAndArtifactConstraints(t *testing.T) {
+	exit1 := 1
+	bundle := &ir.Bundle{
+		Manifest: ir.Manifest{
+			SchemaVersion: ir.SchemaVersion,
+			UniSessionID:  "us_race_art_001",
+			Source:        ir.SourceInfo{Harness: "agy", NativeSessionID: "conv_race"},
+			Title:         "Fix limiter data race",
+		},
+		Events: []ir.Event{
+			{
+				EventID: "evt_1",
+				Seq:     1,
+				Kind:    ir.KindUserMessage,
+				Role:    "user",
+				Payload: ir.EventPayload{Text: "Fix limiter concurrency bug."},
+			},
+			{
+				EventID: "evt_2",
+				Seq:     2,
+				Kind:    ir.KindToolCall,
+				Role:    "assistant",
+				Payload: ir.EventPayload{
+					CallID:        "c1",
+					CanonicalTool: ir.ToolShellExec,
+					CanonicalArgs: map[string]any{"command": "go test -race ./..."},
+				},
+			},
+			{
+				EventID: "evt_3",
+				Seq:     3,
+				Kind:    ir.KindToolResult,
+				Role:    "tool",
+				Payload: ir.EventPayload{
+					CallID:   "c1",
+					Status:   "error",
+					ExitCode: &exit1,
+					OutputText: "WARNING: DATA RACE\n" +
+						"Write at 0x00c00012 by goroutine 9:\n" +
+						"  evallimiter.(*Limiter).Allow() limiter.go:16\n" +
+						"Previous read at 0x00c00012 by goroutine 8:\n" +
+						"  evallimiter.(*Limiter).Allow() limiter.go:13\n" +
+						"FAIL evallimiter",
+				},
+			},
+			{
+				EventID: "evt_4",
+				Seq:     4,
+				Kind:    ir.KindArtifactRef,
+				Role:    "system",
+				Payload: ir.EventPayload{
+					ArtifactName: "plan.md",
+					ArtifactPath: "artifacts/plan.md",
+					Summary:      "Plan: must never add external deps to go.mod.",
+				},
+			},
+		},
+		Attachments: map[string][]byte{
+			"artifacts/plan.md": []byte("# Fix Plan\n- Constraint: must keep zero external dependencies (do not modify go.mod).\n- [ ] Add sync.Mutex to Limiter.Allow\n- [ ] Run go test -race ./...\n"),
+		},
+	}
+
+	h, err := New().GenerateHandoff(bundle, contract.CompactOptions{Mode: "rule", IncludeErrors: true})
+	if err != nil {
+		t.Fatalf("GenerateHandoff failed: %v", err)
+	}
+	if !strings.Contains(h.LastKnownError, "DATA RACE") || !strings.Contains(h.LastKnownError, "limiter.go:16") {
+		t.Fatalf("expected DATA RACE and limiter.go:16 in last_known_error, got %q", h.LastKnownError)
+	}
+	joinedConstraints := strings.Join(h.KeyDecisionsAndConstraints, " | ")
+	if !strings.Contains(joinedConstraints, "zero external dependencies") {
+		t.Fatalf("expected markdown artifact constraint extracted, got %v", h.KeyDecisionsAndConstraints)
+	}
+	joinedPending := strings.Join(h.PendingTasks, " | ")
+	if !strings.Contains(joinedPending, "Add sync.Mutex to Limiter.Allow") {
+		t.Fatalf("expected markdown artifact pending task extracted, got %v", h.PendingTasks)
+	}
+}

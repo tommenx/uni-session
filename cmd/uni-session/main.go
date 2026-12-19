@@ -69,7 +69,7 @@ func runScan(p *pipeline.Pipeline, args []string) error {
 	codexRoot := fs.String("codex-root", "", "override Codex sessions root")
 	agyRoot := fs.String("agy-root", "", "override AGY sessions root")
 	asJSON := fs.Bool("json", false, "output JSON")
-	if err := fs.Parse(args); err != nil {
+	if err := fs.Parse(reorderFlagsFirst(args)); err != nil {
 		return err
 	}
 
@@ -117,7 +117,7 @@ func runInspect(p *pipeline.Pipeline, args []string) error {
 	redact := fs.Bool("redact", true, "run dry-run secret redaction scan")
 	highEntropy := fs.Bool("high-entropy", true, "enable high-entropy secret detection")
 	asJSON := fs.Bool("json", false, "output JSON")
-	if err := fs.Parse(args); err != nil {
+	if err := fs.Parse(reorderFlagsFirst(args)); err != nil {
 		return err
 	}
 	if fs.NArg() < 1 {

@@ -452,3 +452,60 @@ func TestInvalidCustomPatternReturnsError(t *testing.T) {
 		t.Fatalf("expected error for nil bundle")
 	}
 }
+
+func TestHighEntropyIgnoresRealHarnessMetadataAndCatchesSecretKeys(t *testing.T) {
+	metadataLines := []string{
+		`timestamp: "2026-12-19T12:34:56.789Z"`,
+		`created_at="2026-12-19T12:34:56+08:00"`,
+		`conversationId: "3e0cb85c-3a75-4c2e-ba11-240bd7f95bd6"`,
+		`worktreeId: "7b7751b5-c62d-4eb5-ab5f-50f9aa672371::/Users/tommenx/orca/workspaces/uni-session"`,
+		`paneKey: "structured-agent-session-3d7c0225-12af-424d-905f-dc3760e51248:df1c62f6"`,
+		`call_id="toolu_018aBcDeFgHiJkLmNoPqRsTu"`,
+		`session_id: "rollout-2026-11-25T23-36-19-01a21359-c49a-72b0-bb0d-2324afc3d4bd.jsonl"`,
+		`digest="sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"`,
+		`terminal="structworker_90824961-5049-4770-8b64-93bf880b6c85"`,
+		`uri="file:///Users/tommenx/orca/workspaces/uni-session/docs/RFC-001.md"`,
+	}
+
+	realSecret := "Q8wE3rT6yU9iO2pA5sD7fG1hJ4kL0zXc"
+	bundle := &ir.Bundle{
+		Manifest: ir.Manifest{
+			SchemaVersion: ir.SchemaVersion,
+			UniSessionID:  "us_meta_fp_001",
+			Source:        ir.SourceInfo{Harness: "agy", NativeSessionID: "conv_meta"},
+		},
+		Events: []ir.Event{
+			{
+				EventID: "evt_meta",
+				Seq:     1,
+				Kind:    ir.KindToolResult,
+				Role:    "tool",
+				Payload: ir.EventPayload{
+					CallID:     "c1",
+					OutputText: strings.Join(metadataLines, "\n"),
+					RawArgs: map[string]any{
+						"paneKey":        "structured-agent-session-3d7c0225-12af-424d-905f-dc3760e51248:df1c62f6",
+						"conversationId": "3e0cb85c-3a75-4c2e-ba11-240bd7f95bd6",
+						"timestamp":      "2026-12-19T12:34:56.789Z",
+						"signing_secret": realSecret,
+					},
+				},
+			},
+		},
+	}
+
+	eng := New()
+	report, err := eng.Redact(bundle, contract.RedactorOptions{EnableHighEntropy: true})
+	if err != nil {
+		t.Fatalf("Redact failed: %v", err)
+	}
+	if report.RedactedCount != 1 {
+		t.Fatalf("expected exactly 1 match (signing_secret only), got %d: %+v", report.RedactedCount, report.Matches)
+	}
+	if got := bundle.Events[0].Payload.RawArgs["signing_secret"].(string); !strings.HasPrefix(got, "[REDACTED:HIGH_ENTROPY:") {
+		t.Fatalf("expected signing_secret redacted, got %q", got)
+	}
+	if strings.Contains(bundle.Events[0].Payload.OutputText, "[REDACTED:") {
+		t.Fatalf("metadata lines should not be over-redacted: %s", bundle.Events[0].Payload.OutputText)
+	}
+}

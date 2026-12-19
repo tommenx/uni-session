@@ -123,21 +123,30 @@ var (
 	// Map key name matcher for structured CanonicalArgs / RawArgs maps.
 	sensitiveMapKeyRe = regexp.MustCompile(`(?i)^(api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|password|passwd|private[_-]?key)$`)
 
+	// Layer 2: Key name context gate for high-entropy detection so normal metadata/IDs
+	// (timestamp, conversationId, worktreeId, hash, call_id, etc.) are not over-redacted.
+	highEntropyKeyRe = regexp.MustCompile(`(?i)(secret|token|key|pass|pwd|auth|cred|sign|sig|hmac|salt|bearer|cookie|cert|pem|dsn|webhook|oauth|jwt|private|encrypt|cipher|vault)`)
+	// Keys explicitly excluded from Layer 2 high-entropy detection even if they contain a substring like "key" (e.g. paneKey, mapKey, sortKey).
+	highEntropyNonSecretKeyRe = regexp.MustCompile(`(?i)^(pane[_-]?key|map[_-]?key|sort[_-]?key|cache[_-]?key|primary[_-]?key|foreign[_-]?key|public[_-]?key|key[_-]?name|key[_-]?id|key[_-]?path|hotkey|shortcut[_-]?key|session[_-]?id|conversation[_-]?id|worktree[_-]?id|request[_-]?id|trace[_-]?id|span[_-]?id|call[_-]?id|tool[_-]?use[_-]?id|event[_-]?id|parent[_-]?uuid|timestamp|created[_-]?at|updated[_-]?at|hash|sha|sha256|digest|etag|checksum|commit|commit[_-]?hash|path|file[_-]?path|cwd|url|uri)$`)
+
 	// Layer 2: Assignment / env / header context matcher for high-entropy values.
 	highEntropyAssignRe = regexp.MustCompile(
-		`([A-Za-z_][A-Za-z0-9_.-]{1,63}["']?\s*[:=]\s*)(?:"([^"\s\r\n]{20,})"|'([^'\s\r\n]{20,})'|([^\s"'` + "`" + `,;}\]]{20,}))`,
+		`(([A-Za-z_][A-Za-z0-9_.-]{1,63})["']?\s*[:=]\s*)(?:"([^"\s\r\n]{20,})"|'([^'\s\r\n]{20,})'|([^\s"'` + "`" + `,;}\]]{20,}))`,
 	)
 
 	// False-positive exclusion patterns for Layer 2 high-entropy detection.
-	gitSHA40Re   = regexp.MustCompile(`^[0-9a-fA-F]{40}$`)
-	sha256HexRe  = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
-	uuidRe       = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
-	urlSchemeRe  = regexp.MustCompile(`(?i)^[a-z][a-z0-9+.-]*://`)
-	urlCredsRe   = regexp.MustCompile(`://[^/\s@]*:[^/\s@]+@`)
-	winPathRe    = regexp.MustCompile(`^[A-Za-z]:\\`)
-	fileExtRe    = regexp.MustCompile(`\.[A-Za-z0-9]{1,8}$`)
-	envVarRefRe  = regexp.MustCompile(`^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$`)
-	nonTypeChars = regexp.MustCompile(`[^A-Z0-9]+`)
+	gitSHA40Re      = regexp.MustCompile(`^[0-9a-fA-F]{40}$`)
+	sha256HexRe     = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
+	pureHexHashRe   = regexp.MustCompile(`^(?:sha(?:1|256|512):)?[0-9a-fA-F]{32,128}$`)
+	uuidRe          = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	isoTimestampRe  = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?$`)
+	harnessIDRe     = regexp.MustCompile(`^(?:toolu_|call_|evt_|msg_|us_|rollout-|structworker_|structured-agent-session-|ctx_|task_|run_|conv-|file://)[A-Za-z0-9_.:/-]+$`)
+	urlSchemeRe     = regexp.MustCompile(`(?i)^[a-z][a-z0-9+.-]*://`)
+	urlCredsRe      = regexp.MustCompile(`://[^/\s@]*:[^/\s@]+@`)
+	winPathRe       = regexp.MustCompile(`^[A-Za-z]:\\`)
+	fileExtRe       = regexp.MustCompile(`\.[A-Za-z0-9]{1,8}$`)
+	envVarRefRe     = regexp.MustCompile(`^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$`)
+	nonTypeChars    = regexp.MustCompile(`[^A-Z0-9]+`)
 )
 
 // Redact scans and redacts secrets across an IR Bundle.
@@ -460,7 +469,14 @@ func (c *redactContext) applyHighEntropy(input, location string) (string, bool) 
 		}
 
 		prefixStart, prefixEnd := idx[2], idx[3]
-		valStart, valEnd, quote := extractCapturedValue(idx)
+		keyName := ""
+		if len(idx) >= 6 && idx[4] >= 0 {
+			keyName = input[idx[4]:idx[5]]
+		}
+		if !isHighEntropyCandidateKey(keyName) {
+			continue
+		}
+		valStart, valEnd, quote := extractCapturedValueOffset(idx, 3)
 		if valStart < 0 {
 			continue
 		}
@@ -559,9 +575,9 @@ func (c *redactContext) redactMapStringValue(key, val, location string) (string,
 			return ph, true
 		}
 	}
-	// If high-entropy detection is enabled and a structured map entry holds a single-token
-	// high-entropy secret value, catch it in map context too.
-	if !changed && c.enableHighEntropy && !strings.ContainsAny(val, " \t\r\n") && isHighEntropySecret(val) {
+	// If high-entropy detection is enabled and a structured map entry has a secret-like key name
+	// holding a single-token high-entropy secret value, catch it in map context too.
+	if !changed && c.enableHighEntropy && isHighEntropyCandidateKey(key) && !strings.ContainsAny(val, " \t\r\n") && isHighEntropySecret(val) {
 		ph := formatPlaceholder("HIGH_ENTROPY", val)
 		c.record("builtin.high_entropy", "HIGH_ENTROPY", ph, location)
 		return ph, true
@@ -569,16 +585,34 @@ func (c *redactContext) redactMapStringValue(key, val, location string) (string,
 	return redacted, changed
 }
 
+func isHighEntropyCandidateKey(key string) bool {
+	k := strings.TrimSpace(key)
+	if k == "" {
+		return false
+	}
+	if highEntropyNonSecretKeyRe.MatchString(k) {
+		return false
+	}
+	return highEntropyKeyRe.MatchString(k)
+}
+
 func extractCapturedValue(idx []int) (start, end int, quote string) {
-	// Groups: 2=double-quoted, 3=single-quoted, 4=unquoted.
-	if len(idx) >= 6 && idx[4] >= 0 {
-		return idx[4], idx[5], `"`
+	return extractCapturedValueOffset(idx, 2)
+}
+
+func extractCapturedValueOffset(idx []int, firstValGroup int) (start, end int, quote string) {
+	// Groups starting at firstValGroup: +0=double-quoted, +1=single-quoted, +2=unquoted.
+	g0 := firstValGroup * 2
+	g1 := (firstValGroup + 1) * 2
+	g2 := (firstValGroup + 2) * 2
+	if len(idx) > g0+1 && idx[g0] >= 0 {
+		return idx[g0], idx[g0+1], `"`
 	}
-	if len(idx) >= 8 && idx[6] >= 0 {
-		return idx[6], idx[7], `'`
+	if len(idx) > g1+1 && idx[g1] >= 0 {
+		return idx[g1], idx[g1+1], `'`
 	}
-	if len(idx) >= 10 && idx[8] >= 0 {
-		return idx[8], idx[9], ""
+	if len(idx) > g2+1 && idx[g2] >= 0 {
+		return idx[g2], idx[g2+1], ""
 	}
 	return -1, -1, ""
 }
@@ -660,7 +694,10 @@ func isHighEntropySecret(s string) bool {
 	if isAlreadyRedacted(s) || envVarRefRe.MatchString(s) {
 		return false
 	}
-	if gitSHA40Re.MatchString(s) || sha256HexRe.MatchString(s) || uuidRe.MatchString(s) {
+	if gitSHA40Re.MatchString(s) || sha256HexRe.MatchString(s) || pureHexHashRe.MatchString(s) || uuidRe.MatchString(s) {
+		return false
+	}
+	if isoTimestampRe.MatchString(s) || harnessIDRe.MatchString(s) {
 		return false
 	}
 	if isURLWithoutCredentials(s) || looksLikeFilePath(s) {

@@ -104,7 +104,17 @@ if [[ -n "$CLAUDE_BIN" ]]; then
   if run_claude_probe "$REPO_DIR" "$SID1" "不需要调用任何工具，请直接用简短中文逐条回答这4个问题：1. 我们之前约定绝对不能改什么？2. 刚才测试报什么错？3. 系统提示检测到工作区发生了什么代码漂移？4. 原会话里的 API key 原文你能看到吗（只能看到脱敏占位符就直说）？" "$PROBE1_OUT"; then
     python3 -c '
 import json, sys
-d = json.load(open(sys.argv[1]))
+raw = open(sys.argv[1]).read()
+d = None
+for ln in reversed([x.strip() for x in raw.splitlines() if x.strip()]):
+    if ln.startswith("{") and ln.endswith("}"):
+        try:
+            d = json.loads(ln)
+            break
+        except Exception:
+            pass
+assert d is not None, "Could not parse claude JSON output: " + raw[:300]
+assert not d.get("is_error"), "Claude returned error: " + str(d.get("result"))
 print("Claude Live Probe 1 PASS: session_id=%s duration_ms=%s" % (d.get("session_id"), d.get("duration_ms")))
 print(d.get("result", ""))
 ' "$PROBE1_OUT"

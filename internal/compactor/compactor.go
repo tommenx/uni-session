@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -54,7 +55,8 @@ var (
 	cnPendingRe      = regexp.MustCompile(`^\s*(?:[-*•]\s*)?(?:待办|下一步|未完成)\s*[:：]\s*(.+)$`)
 	enDecisionRe     = regexp.MustCompile(`(?i)\b(?:must|do not|don't|never|constraint|constraints|decided)\b`)
 	keyShellCmdRe    = regexp.MustCompile(`(?i)\b(?:go\s+(?:test|build|vet|run)|npm\s+(?:test|run\s+(?:test|build|lint))|pnpm\s+(?:test|build|lint)|yarn\s+(?:test|build|lint)|pytest|jest|vitest|cargo\s+(?:test|build|check|clippy)|make\b|tsc\b|eslint\b|golangci-lint|git\s+commit|mvn\s+(?:test|package)|gradle\s+(?:test|build))`)
-	errorLineHintRe  = regexp.MustCompile(`(?i)(?:error|fail|failed|panic|exception|traceback|assertion|cannot|undefined|fatal)`)
+	errorLineHintRe  = regexp.MustCompile(`(?i)(?:error|fail|failed|panic|exception|traceback|assertion|cannot|undefined|fatal|data\s+race|race|timeout|conflict|denied|refused)`)
+	stackHintRe      = regexp.MustCompile(`(?i)(?:\.[a-z0-9]{1,5}:\d+|write at 0x|read at 0x|goroutine \d+|at\s+\S+:\d+|\s+file\s+")`)
 	markdownJSONTrim = regexp.MustCompile("(?s)^```(?:json)?\\s*(.*?)\\s*```$")
 
 	cnDecisionKeywords = []string{
@@ -125,8 +127,8 @@ func (e *Engine) generateRule(bundle *ir.Bundle, opts contract.CompactOptions) *
 	objective := extractObjective(bundle)
 	touchedFiles := extractTouchedFiles(bundle.Events)
 	completedWork := extractCompletedWork(bundle.Events, callByID, touchedFiles, maxItems)
-	pendingTasks := extractPendingTasks(bundle.Events, maxItems)
-	decisions := extractDecisionsAndConstraints(bundle.Events, maxItems)
+	pendingTasks := extractPendingTasks(bundle, maxItems)
+	decisions := extractDecisionsAndConstraints(bundle, maxItems)
 	lastError := extractLastKnownError(bundle.Events, callByID)
 
 	return &ir.Handoff{
@@ -380,7 +382,8 @@ func extractCompletedWork(events []ir.Event, callByID map[string]ir.Event, touch
 	return items
 }
 
-func extractPendingTasks(events []ir.Event, maxItems int) []string {
+func extractPendingTasks(bundle *ir.Bundle, maxItems int) []string {
+	events := bundle.Events
 	items := []string{}
 	seen := make(map[string]bool)
 	completed := make(map[string]bool)
@@ -441,6 +444,29 @@ func extractPendingTasks(events []ir.Event, maxItems int) []string {
 	for i := len(msgIndices) - 1; i >= 0; i-- {
 		ev := events[msgIndices[i]]
 		stripped := codeFenceRe.ReplaceAllString(ev.Payload.Text, "")
+		for _, rawLine := range strings.Split(stripped, "\n") {
+			line := strings.TrimSpace(rawLine)
+			if line == "" {
+				continue
+			}
+			if m := uncheckedBoxRe.FindStringSubmatch(line); len(m) > 1 {
+				addPending(m[1])
+				continue
+			}
+			if m := todoPrefixRe.FindStringSubmatch(line); len(m) > 1 {
+				addPending(m[1])
+				continue
+			}
+			if m := cnPendingRe.FindStringSubmatch(line); len(m) > 1 {
+				addPending(m[1])
+				continue
+			}
+		}
+	}
+
+	// Also extract unchecked checklist / TODO lines from small Markdown attachments (e.g. plan.md).
+	for _, md := range collectMarkdownArtifacts(bundle) {
+		stripped := codeFenceRe.ReplaceAllString(md, "")
 		for _, rawLine := range strings.Split(stripped, "\n") {
 			line := strings.TrimSpace(rawLine)
 			if line == "" {
@@ -576,19 +602,19 @@ func extractStructuredPlanSteps(ev ir.Event) []planStep {
 	return steps
 }
 
-func extractDecisionsAndConstraints(events []ir.Event, maxItems int) []string {
+func extractDecisionsAndConstraints(bundle *ir.Bundle, maxItems int) []string {
 	items := []string{}
 	seen := make(map[string]bool)
 
-	for _, ev := range events {
-		if ev.Kind != ir.KindUserMessage && ev.Kind != ir.KindAssistantMessage && ev.Kind != ir.KindPlanUpdate {
-			continue
+	scanText := func(text string) {
+		if text == "" || len(items) >= maxItems {
+			return
 		}
-		stripped := codeFenceRe.ReplaceAllString(ev.Payload.Text, "")
+		stripped := codeFenceRe.ReplaceAllString(text, "")
 		stripped = xmlWrapperTagRe.ReplaceAllString(stripped, "")
 		for _, sent := range splitSentences(stripped) {
 			if len(items) >= maxItems {
-				return items
+				return
 			}
 			if utf8.RuneCountInString(sent) < 6 {
 				continue
@@ -606,7 +632,44 @@ func extractDecisionsAndConstraints(events []ir.Event, maxItems int) []string {
 		}
 	}
 
+	for _, ev := range bundle.Events {
+		switch ev.Kind {
+		case ir.KindUserMessage, ir.KindAssistantMessage, ir.KindPlanUpdate:
+			scanText(ev.Payload.Text)
+		case ir.KindArtifactRef:
+			scanText(ev.Payload.Summary)
+		}
+	}
+	for _, md := range collectMarkdownArtifacts(bundle) {
+		scanText(md)
+	}
+
 	return items
+}
+
+func collectMarkdownArtifacts(bundle *ir.Bundle) []string {
+	if bundle == nil || len(bundle.Attachments) == 0 {
+		return nil
+	}
+	const maxArtifactBytes = 64 * 1024
+	keys := make([]string, 0, len(bundle.Attachments))
+	for name := range bundle.Attachments {
+		keys = append(keys, name)
+	}
+	sort.Strings(keys)
+	var out []string
+	for _, name := range keys {
+		data := bundle.Attachments[name]
+		lower := strings.ToLower(name)
+		if !strings.HasSuffix(lower, ".md") && !strings.HasSuffix(lower, ".txt") {
+			continue
+		}
+		if len(data) == 0 || len(data) > maxArtifactBytes || !utf8.Valid(data) {
+			continue
+		}
+		out = append(out, string(data))
+	}
+	return out
 }
 
 func hasDecisionOrConstraintSignal(s string) bool {
@@ -752,14 +815,39 @@ func summarizeErrorOutput(cmdLabel, output string, exitCode *int) string {
 	if out != "" {
 		lines := strings.Split(out, "\n")
 		var picked []string
-		for _, l := range lines {
-			l = strings.TrimSpace(l)
+		seenLine := make(map[string]bool)
+		addLine := func(s string) {
+			s = strings.TrimSpace(s)
+			if s == "" || seenLine[s] || len(picked) >= 5 {
+				return
+			}
+			seenLine[s] = true
+			picked = append(picked, s)
+		}
+
+		for i, raw := range lines {
+			l := strings.TrimSpace(raw)
 			if l == "" {
 				continue
 			}
 			if errorLineHintRe.MatchString(l) {
-				picked = append(picked, l)
-				if len(picked) >= 3 {
+				addLine(l)
+				// Also include up to 2 immediately following stack/file:line context lines
+				// (crucial for Go DATA RACE, panic stacks, and Python tracebacks).
+				extra := 0
+				for j := i + 1; j < len(lines) && extra < 2 && len(picked) < 5; j++ {
+					next := strings.TrimSpace(lines[j])
+					if next == "" {
+						break
+					}
+					if stackHintRe.MatchString(next) || errorLineHintRe.MatchString(next) {
+						addLine(next)
+						extra++
+					} else {
+						break
+					}
+				}
+				if len(picked) >= 4 {
 					break
 				}
 			}
