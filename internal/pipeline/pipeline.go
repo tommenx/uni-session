@@ -9,6 +9,7 @@ import (
 
 	"github.com/uni-session/uni-session/internal/adapters/agy"
 	"github.com/uni-session/uni-session/internal/adapters/codex"
+	"github.com/uni-session/uni-session/internal/adapters/workbuddy"
 	"github.com/uni-session/uni-session/internal/compactor"
 	"github.com/uni-session/uni-session/internal/contract"
 	"github.com/uni-session/uni-session/internal/hydrator/cc"
@@ -24,14 +25,16 @@ type Pipeline struct {
 	Hydrator  contract.Hydrator
 }
 
-// NewDefault constructs the standard POC pipeline (Codex + AGY -> Redact -> Compact -> CC Hydrator).
+// NewDefault constructs the standard pipeline (Codex + AGY + WorkBuddy -> Redact -> Compact -> CC Hydrator).
 func NewDefault() *Pipeline {
 	codexAdp := codex.New()
 	agyAdp := agy.New()
+	wbAdp := workbuddy.New()
 	return &Pipeline{
 		Adapters: map[string]contract.SourceAdapter{
 			codexAdp.Harness(): codexAdp,
 			agyAdp.Harness():   agyAdp,
+			wbAdp.Harness():    wbAdp,
 		},
 		Redactor:  redactor.New(),
 		Compactor: compactor.New(),
@@ -41,10 +44,11 @@ func NewDefault() *Pipeline {
 
 // ScanOptions controls local session discovery.
 type ScanOptions struct {
-	Source     string   // "all" | "codex" | "agy"
-	CodexRoots []string // optional override
-	AGYRoots   []string // optional override
-	Limit      int      // 0 means unlimited
+	Source         string   // "all" | "codex" | "agy" | "workbuddy"
+	CodexRoots     []string // optional override
+	AGYRoots       []string // optional override
+	WorkBuddyRoots []string // optional override
+	Limit          int      // 0 means unlimited
 }
 
 // Scan discovers sessions across configured harnesses sorted newest-first.
@@ -76,6 +80,9 @@ func (p *Pipeline) Scan(opts ScanOptions) ([]contract.SessionSummary, error) {
 		if err := collect("agy", opts.AGYRoots); err != nil {
 			return nil, err
 		}
+		if err := collect("workbuddy", opts.WorkBuddyRoots); err != nil {
+			return nil, err
+		}
 	case "codex":
 		if err := collect("codex", opts.CodexRoots); err != nil {
 			return nil, err
@@ -84,8 +91,12 @@ func (p *Pipeline) Scan(opts ScanOptions) ([]contract.SessionSummary, error) {
 		if err := collect("agy", opts.AGYRoots); err != nil {
 			return nil, err
 		}
+	case "workbuddy":
+		if err := collect("workbuddy", opts.WorkBuddyRoots); err != nil {
+			return nil, err
+		}
 	default:
-		return nil, fmt.Errorf("unsupported source filter %q (expected all|codex|agy)", opts.Source)
+		return nil, fmt.Errorf("unsupported source filter %q (expected all|codex|agy|workbuddy)", opts.Source)
 	}
 
 	sort.Slice(all, func(i, j int) bool {
@@ -149,6 +160,9 @@ func (p *Pipeline) ResolveSource(ref string, explicitHarness string, scanOpts Sc
 func detectHarnessFromPath(path string) string {
 	lower := strings.ToLower(filepath.ToSlash(path))
 	base := filepath.Base(lower)
+	if strings.Contains(lower, "/.workbuddy/") || strings.Contains(lower, "/workbuddy/") {
+		return "workbuddy"
+	}
 	if base == "transcript.jsonl" || strings.Contains(lower, "antigravity") || strings.Contains(lower, "agy-sessions") {
 		return "agy"
 	}

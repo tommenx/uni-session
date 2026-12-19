@@ -4,16 +4,20 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"text/tabwriter"
 
 	"github.com/uni-session/uni-session/internal/contract"
 	"github.com/uni-session/uni-session/internal/ir"
+	"github.com/uni-session/uni-session/internal/migrator"
 	"github.com/uni-session/uni-session/internal/pipeline"
+	"github.com/uni-session/uni-session/internal/replayserver"
 )
 
-const cliVersion = "0.1.0-poc"
+const cliVersion = "0.2.0-phase2"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -33,6 +37,10 @@ func main() {
 		err = runInspect(p, args)
 	case "import":
 		err = runImport(p, args)
+	case "migrate-env":
+		err = runMigrateEnv(args)
+	case "serve":
+		err = runServe(args)
 	case "verify-bundle":
 		err = runVerifyBundle(args)
 	case "version", "--version", "-v":
@@ -52,22 +60,25 @@ func main() {
 }
 
 func printUsage() {
-	fmt.Println(`uni-session - Cross-harness coding session migration CLI (Go POC)
+	fmt.Println(`uni-session - Cross-harness coding session migration CLI
 
 Usage:
   uni-session scan [flags]
   uni-session inspect <session-id-or-path> [flags]
   uni-session import <session-id-or-path> --to cc [flags]
+  uni-session migrate-env --from workbuddy [flags]
+  uni-session serve --bundles <dir> [--static web/dist] [--addr 127.0.0.1:8787]
   uni-session verify-bundle <bundle-dir>
   uni-session version`)
 }
 
 func runScan(p *pipeline.Pipeline, args []string) error {
 	fs := flag.NewFlagSet("scan", flag.ContinueOnError)
-	source := fs.String("source", "all", "source harness: all|codex|agy")
+	source := fs.String("source", "all", "source harness: all|codex|agy|workbuddy")
 	limit := fs.Int("limit", 20, "max sessions to display (0 = all)")
 	codexRoot := fs.String("codex-root", "", "override Codex sessions root")
 	agyRoot := fs.String("agy-root", "", "override AGY sessions root")
+	wbRoot := fs.String("workbuddy-root", "", "override WorkBuddy sessions root")
 	asJSON := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(reorderFlagsFirst(args)); err != nil {
 		return err
@@ -82,6 +93,9 @@ func runScan(p *pipeline.Pipeline, args []string) error {
 	}
 	if *agyRoot != "" {
 		opts.AGYRoots = []string{*agyRoot}
+	}
+	if *wbRoot != "" {
+		opts.WorkBuddyRoots = []string{*wbRoot}
 	}
 
 	items, err := p.Scan(opts)
@@ -261,6 +275,98 @@ func runVerifyBundle(args []string) error {
 	return nil
 }
 
+func runMigrateEnv(args []string) error {
+	fs := flag.NewFlagSet("migrate-env", flag.ContinueOnError)
+	defaults := migrator.DefaultOptions()
+	from := fs.String("from", defaults.FromHarness, "source harness (currently supports workbuddy)")
+	wbRoot := fs.String("workbuddy-root", "", "override WorkBuddy root directory (default ~/.workbuddy)")
+	projectDir := fs.String("project", "", "target project directory (writes project-level CLAUDE.md / .mcp.json / .claude/skills)")
+	claudeMD := fs.String("claude-md", "", "override target CLAUDE.md path")
+	mcpJSON := fs.String("mcp-json", "", "override target .mcp.json path")
+	skillsDir := fs.String("skills-dir", "", "override target skills directory")
+	includeRules := fs.Bool("rules", true, "migrate rules and memory into CLAUDE.md")
+	includeMCP := fs.Bool("mcp", true, "migrate MCP server definitions")
+	includeConnectors := fs.Bool("connectors", true, "include enabled-only WorkBuddy connectors")
+	includeSkills := fs.Bool("skills", true, "migrate custom WorkBuddy skills")
+	redact := fs.Bool("redact", true, "redact hardcoded plaintext secrets (preserves ${ENV_VAR})")
+	overwrite := fs.Bool("overwrite", false, "overwrite existing CC MCP servers / skills on collision")
+	dryRun := fs.Bool("dry-run", false, "preview migration plan without writing any files")
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(reorderFlagsFirst(args)); err != nil {
+		return err
+	}
+
+	opts := migrator.Options{
+		FromHarness:              *from,
+		WorkBuddyRoot:            *wbRoot,
+		ProjectDir:               *projectDir,
+		TargetClaudeMD:           *claudeMD,
+		TargetMCPJSON:            *mcpJSON,
+		TargetSkillsDir:          *skillsDir,
+		IncludeRules:             *includeRules,
+		IncludeMCP:               *includeMCP,
+		IncludeEnabledConnectors: *includeConnectors,
+		IncludeSkills:            *includeSkills,
+		RedactSecrets:            *redact,
+		Overwrite:                *overwrite,
+		DryRun:                   *dryRun,
+	}
+
+	rep, err := migrator.New().Migrate(opts)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return writeJSON(rep)
+	}
+
+	mode := "APPLIED"
+	if rep.DryRun {
+		mode = "DRY-RUN"
+	}
+	fmt.Printf("Environment Migration (%s -> Claude Code) [%s]\n", rep.FromHarness, mode)
+	fmt.Printf("  Summary: %v | Redacted secrets: %d\n", rep.Summary, rep.RedactedSecrets)
+	if len(rep.Items) > 0 {
+		tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
+		fmt.Fprintln(tw, "  CATEGORY\tACTION\tNAME\tTARGET")
+		for _, it := range rep.Items {
+			fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\n", it.Category, it.Action, it.Name, it.TargetPath)
+		}
+		_ = tw.Flush()
+	}
+	for _, w := range rep.Warnings {
+		fmt.Printf("  Warning: %s\n", w)
+	}
+	return nil
+}
+
+func runServe(args []string) error {
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	bundlesDir := fs.String("bundles", "./tmp/bundles", "directory containing .usession bundles (or a single .usession dir)")
+	staticDir := fs.String("static", "", "built Replay UI static dir (defaults to ./web/dist if present)")
+	addr := fs.String("addr", "127.0.0.1:8787", "listen address")
+	if err := fs.Parse(reorderFlagsFirst(args)); err != nil {
+		return err
+	}
+
+	sd := *staticDir
+	if sd == "" {
+		if info, err := os.Stat(filepath.Join("web", "dist")); err == nil && info.IsDir() {
+			sd = filepath.Join("web", "dist")
+		}
+	}
+
+	handler := replayserver.NewHandler(*bundlesDir, sd)
+	fmt.Printf("Uni-Session Replay Server listening at http://%s\n", *addr)
+	fmt.Printf("  Bundles dir: %s\n", *bundlesDir)
+	if sd != "" {
+		fmt.Printf("  Replay UI:   %s\n", sd)
+	} else {
+		fmt.Printf("  Replay UI:   (API-only; run `cd web && pnpm build` to enable static UI)\n")
+	}
+	return http.ListenAndServe(*addr, handler)
+}
+
 // reorderFlagsFirst allows positional args before flags (e.g. `import <path> --to cc`).
 func reorderFlagsFirst(args []string) []string {
 	var flags, pos []string
@@ -270,6 +376,11 @@ func reorderFlagsFirst(args []string) []string {
 		"--check-drift": true, "-check-drift": true,
 		"--dry-run": true, "-dry-run": true,
 		"--json": true, "-json": true,
+		"--rules": true, "-rules": true,
+		"--mcp": true, "-mcp": true,
+		"--connectors": true, "-connectors": true,
+		"--skills": true, "-skills": true,
+		"--overwrite": true, "-overwrite": true,
 	}
 	for i := 0; i < len(args); i++ {
 		a := args[i]
