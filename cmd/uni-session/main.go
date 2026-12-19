@@ -37,6 +37,8 @@ func main() {
 		err = runInspect(p, args)
 	case "import":
 		err = runImport(p, args)
+	case "hydrate":
+		err = runHydrate(p, args)
 	case "migrate-env":
 		err = runMigrateEnv(args)
 	case "serve":
@@ -66,6 +68,7 @@ Usage:
   uni-session scan [flags]
   uni-session inspect <session-id-or-path> [flags]
   uni-session import <session-id-or-path> --to cc [flags]
+  uni-session hydrate <bundle.usession> --target-cwd <dir> [flags]
   uni-session migrate-env --from workbuddy [flags]
   uni-session serve --bundles <dir> [--static web/dist] [--addr 127.0.0.1:8787]
   uni-session verify-bundle <bundle-dir>
@@ -262,6 +265,61 @@ func runImport(p *pipeline.Pipeline, args []string) error {
 	return nil
 }
 
+func runHydrate(p *pipeline.Pipeline, args []string) error {
+	fs := flag.NewFlagSet("hydrate", flag.ContinueOnError)
+	targetCWD := fs.String("target-cwd", "", "target workspace CWD inside local/cloud sandbox")
+	projectsRoot := fs.String("projects-root", "", "override Claude projects dir (default ~/.claude/projects)")
+	recentTurns := fs.Int("recent-turns", 3, "number of recent turns to replay")
+	maxRecentTokens := fs.Int("max-recent-tokens", 8000, "token budget for recent turns")
+	checkDrift := fs.Bool("check-drift", true, "run git workspace drift check")
+	recompact := fs.Bool("recompact", false, "regenerate handoff.json before hydrating")
+	compactMode := fs.String("compact-mode", "rule", "compactor mode if recompacting: rule|llm")
+	dryRun := fs.Bool("dry-run", false, "synthesize and validate without writing CC JSONL to disk")
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(reorderFlagsFirst(args)); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return fmt.Errorf("usage: uni-session hydrate <bundle.usession> --target-cwd <dir> [flags]")
+	}
+
+	report, err := p.HydrateBundle(fs.Arg(0), pipeline.HydrateBundleOptions{
+		Recompact: *recompact,
+		CompactOpts: contract.CompactOptions{
+			Mode:          *compactMode,
+			LLMEndpoint:   os.Getenv("UNI_SESSION_LLM_ENDPOINT"),
+			LLMAPIKey:     os.Getenv("UNI_SESSION_LLM_API_KEY"),
+			LLMModel:      os.Getenv("UNI_SESSION_LLM_MODEL"),
+			IncludeErrors: true,
+		},
+		HydrateOpts: contract.HydrateOptions{
+			TargetCWD:       *targetCWD,
+			ProjectsRoot:    *projectsRoot,
+			RecentTurns:     *recentTurns,
+			MaxRecentTokens: *maxRecentTokens,
+			CheckDrift:      *checkDrift,
+			DryRun:          *dryRun,
+		},
+	})
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return writeJSON(report)
+	}
+	h := report.HydrateResult
+	fmt.Printf("Hydrated uploaded bundle (%s) -> Claude Code CLI\n", report.Harness)
+	fmt.Printf("  Bundle:       %s\n", report.BundleDir)
+	fmt.Printf("  CC Session:   %s\n", h.SessionID)
+	fmt.Printf("  Output JSONL: %s\n", h.OutputPath)
+	fmt.Printf("  Tokens:       ~%d -> ~%d (%.1f%% saved)\n", h.OriginalTokens, h.EstimatedTokens, report.CompressionPct)
+	if h.Drift.Checked {
+		fmt.Printf("  Git Drift:    hasDrift=%v (%s)\n", h.Drift.HasDrift, h.Drift.SummaryNote)
+	}
+	fmt.Printf("\nNext step:\n  %s\n", h.ResumeCommand)
+	return nil
+}
+
 func runVerifyBundle(args []string) error {
 	if len(args) < 1 {
 		return fmt.Errorf("usage: uni-session verify-bundle <bundle-dir>")
@@ -381,6 +439,7 @@ func reorderFlagsFirst(args []string) []string {
 		"--connectors": true, "-connectors": true,
 		"--skills": true, "-skills": true,
 		"--overwrite": true, "-overwrite": true,
+		"--recompact": true, "-recompact": true,
 	}
 	for i := 0; i < len(args); i++ {
 		a := args[i]

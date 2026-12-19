@@ -96,11 +96,15 @@ func (h *Hydrator) hydrateWithValidator(bundle *ir.Bundle, opts contract.Hydrate
 	}
 
 	origTokens := estimateOriginalTokens(bundle)
-	handoffMD := buildHandoffMarkdown(bundle, targetCWD, drift)
+	remappedBundle, remapNote := remapBundleForTargetCWD(bundle, targetCWD)
+	handoffMD := buildHandoffMarkdown(remappedBundle, targetCWD, drift)
+	if remapNote != "" {
+		handoffMD += "\n\n## Cross-Machine Workspace Remapping\n" + remapNote
+	}
 
 	// Compile recent turns safely.
 	var warnings []string
-	recentMsgs, turnWarnings := buildRecentMessages(bundle.Events, recentTurnsLimit, maxRecentTokens, maxToolOutputBytes)
+	recentMsgs, turnWarnings := buildRecentMessages(remappedBundle.Events, recentTurnsLimit, maxRecentTokens, maxToolOutputBytes)
 	warnings = append(warnings, turnWarnings...)
 
 	baseTime := time.Now().UTC()

@@ -910,3 +910,63 @@ func TestPoison8_ValidateCCLinesRejections(t *testing.T) {
 		})
 	}
 }
+
+func TestCrossMachinePathRemapping(t *testing.T) {
+	b := &ir.Bundle{
+		Manifest: ir.Manifest{
+			SchemaVersion: ir.SchemaVersion,
+			UniSessionID:  "us_remap_001",
+			Source:        ir.SourceInfo{Harness: "codex", NativeSessionID: "codex_mac"},
+			Workspace:     ir.WorkspaceInfo{CWD: "/Users/dev/projects/order-saga", GitBranch: "main"},
+		},
+		Events: []ir.Event{
+			{
+				EventID: "e1", Seq: 1, Kind: ir.KindUserMessage, Role: "user",
+				Payload:     ir.EventPayload{Text: "Check /Users/dev/projects/order-saga/pkg/saga/orchestrator.go"},
+				Portability: ir.Portability{PortableToAPI: true, ReplayableAsNative: true},
+			},
+			{
+				EventID: "e2", ParentEventID: "e1", Seq: 2, Kind: ir.KindToolCall, Role: "assistant",
+				Payload: ir.EventPayload{
+					CallID: "c1", CanonicalTool: ir.ToolFileRead, RawToolName: "read_file",
+					CanonicalArgs: map[string]any{"path": "/Users/dev/projects/order-saga/pkg/saga/orchestrator.go"},
+				},
+				Portability: ir.Portability{PortableToAPI: true, ReplayableAsNative: true},
+			},
+			{
+				EventID: "e3", ParentEventID: "e2", Seq: 3, Kind: ir.KindToolResult, Role: "tool",
+				Payload:     ir.EventPayload{CallID: "c1", Status: "ok", OutputText: "package saga"},
+				Portability: ir.Portability{PortableToAPI: true, ReplayableAsNative: true},
+			},
+			{
+				EventID: "e4", ParentEventID: "e3", Seq: 4, Kind: ir.KindAssistantMessage, Role: "assistant",
+				Payload:     ir.EventPayload{Text: "Inspected /Users/dev/projects/order-saga/pkg/saga/orchestrator.go"},
+				Portability: ir.Portability{PortableToAPI: true, ReplayableAsNative: true},
+			},
+		},
+		Handoff: &ir.Handoff{
+			Generator:    "rule-based-v1",
+			Objective:    "Fix saga bug in /Users/dev/projects/order-saga/pkg/saga/orchestrator.go",
+			TouchedFiles: []ir.TouchedFile{{Path: "/Users/dev/projects/order-saga/pkg/saga/orchestrator.go", Action: "read"}},
+		},
+	}
+
+	res, err := New().Hydrate(b, contract.HydrateOptions{
+		TargetCWD:    "/workspace/order-saga",
+		ProjectsRoot: t.TempDir(),
+		DryRun:       true,
+	})
+	if err != nil {
+		t.Fatalf("Hydrate failed: %v", err)
+	}
+	joined := strings.Join(res.JSONLLines, "\n")
+	if !strings.Contains(joined, "/workspace/order-saga/pkg/saga/orchestrator.go") {
+		t.Fatalf("expected remapped linux sandbox path in JSONL")
+	}
+	if !strings.Contains(joined, "Cross-Machine Workspace Remapping") {
+		t.Fatalf("expected remapping notice in Handoff")
+	}
+	if b.Handoff.TouchedFiles[0].Path != "/Users/dev/projects/order-saga/pkg/saga/orchestrator.go" {
+		t.Fatalf("original bundle must not be mutated")
+	}
+}

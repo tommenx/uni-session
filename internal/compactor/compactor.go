@@ -53,14 +53,14 @@ var (
 	checkedBoxRe     = regexp.MustCompile(`^\s*(?:[-*•]\s*)?\[[xX]\]\s*(.+)$`)
 	todoPrefixRe     = regexp.MustCompile(`(?i)^\s*(?:[-*•]\s*)?(?:TODO|PENDING|FIXME)\s*[:：-]?\s*(.+)$`)
 	cnPendingRe      = regexp.MustCompile(`^\s*(?:[-*•]\s*)?(?:待办|下一步|未完成)\s*[:：]\s*(.+)$`)
-	enDecisionRe     = regexp.MustCompile(`(?i)\b(?:must|do not|don't|never|constraint|constraints|decided)\b`)
+	enDecisionRe     = regexp.MustCompile(`(?i)\b(?:must|do not|don't|never|constraint|constraints|decided|forbid|forbidden|prohibit|strictly|require|required|ensure|always)\b`)
 	keyShellCmdRe    = regexp.MustCompile(`(?i)\b(?:go\s+(?:test|build|vet|run)|npm\s+(?:test|run\s+(?:test|build|lint))|pnpm\s+(?:test|build|lint)|yarn\s+(?:test|build|lint)|pytest|jest|vitest|cargo\s+(?:test|build|check|clippy)|make\b|tsc\b|eslint\b|golangci-lint|git\s+commit|mvn\s+(?:test|package)|gradle\s+(?:test|build))`)
 	errorLineHintRe  = regexp.MustCompile(`(?i)(?:error|fail|failed|panic|exception|traceback|assertion|cannot|undefined|fatal|data\s+race|race|timeout|conflict|denied|refused)`)
 	stackHintRe      = regexp.MustCompile(`(?i)(?:\.[a-z0-9]{1,5}:\d+|write at 0x|read at 0x|goroutine \d+|at\s+\S+:\d+|\s+file\s+")`)
 	markdownJSONTrim = regexp.MustCompile("(?s)^```(?:json)?\\s*(.*?)\\s*```$")
 
 	cnDecisionKeywords = []string{
-		"不得", "不要", "必须", "约定", "约束", "决定", "采用",
+		"不得", "不要", "必须", "约定", "约束", "决定", "采用", "严禁", "禁止", "务必", "不可", "只允许", "不能",
 	}
 
 	trivialUserMessages = map[string]bool{
@@ -128,7 +128,11 @@ func (e *Engine) generateRule(bundle *ir.Bundle, opts contract.CompactOptions) *
 	touchedFiles := extractTouchedFiles(bundle.Events)
 	completedWork := extractCompletedWork(bundle.Events, callByID, touchedFiles, maxItems)
 	pendingTasks := extractPendingTasks(bundle, maxItems)
-	decisions := extractDecisionsAndConstraints(bundle, maxItems)
+	constraintLimit := maxItems
+	if constraintLimit < 16 {
+		constraintLimit = 16
+	}
+	decisions := extractDecisionsAndConstraints(bundle, constraintLimit)
 	lastError := extractLastKnownError(bundle.Events, callByID)
 
 	return &ir.Handoff{
@@ -632,9 +636,11 @@ func extractDecisionsAndConstraints(bundle *ir.Bundle, maxItems int) []string {
 		}
 	}
 
+	// Pass 1 (High Priority): user-stated constraints, plans, and artifacts so verbose
+	// assistant prose in long 20+ turn sessions never crowds out hard user constraints.
 	for _, ev := range bundle.Events {
 		switch ev.Kind {
-		case ir.KindUserMessage, ir.KindAssistantMessage, ir.KindPlanUpdate:
+		case ir.KindUserMessage, ir.KindPlanUpdate:
 			scanText(ev.Payload.Text)
 		case ir.KindArtifactRef:
 			scanText(ev.Payload.Summary)
@@ -642,6 +648,12 @@ func extractDecisionsAndConstraints(bundle *ir.Bundle, maxItems int) []string {
 	}
 	for _, md := range collectMarkdownArtifacts(bundle) {
 		scanText(md)
+	}
+	// Pass 2 (Secondary): assistant-stated architectural decisions fill remaining slots.
+	for _, ev := range bundle.Events {
+		if ev.Kind == ir.KindAssistantMessage {
+			scanText(ev.Payload.Text)
+		}
 	}
 
 	return items

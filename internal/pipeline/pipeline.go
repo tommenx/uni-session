@@ -310,6 +310,54 @@ func (p *Pipeline) ImportToCC(ref string, opts ImportOptions) (*ImportReport, er
 	return report, nil
 }
 
+// HydrateBundleOptions configures cloud/sandbox hydration directly from an uploaded .usession bundle directory.
+type HydrateBundleOptions struct {
+	Recompact   bool
+	CompactOpts contract.CompactOptions
+	HydrateOpts contract.HydrateOptions
+}
+
+// HydrateBundle loads a pre-packed .usession bundle (e.g. uploaded into a cloud Docker sandbox)
+// without requiring access to the original source harness files, and hydrates it into Claude Code CLI.
+func (p *Pipeline) HydrateBundle(bundleDir string, opts HydrateBundleOptions) (*ImportReport, error) {
+	bundle, err := ir.ReadBundle(bundleDir)
+	if err != nil {
+		return nil, fmt.Errorf("read bundle %s: %w", bundleDir, err)
+	}
+
+	if bundle.Handoff == nil || opts.Recompact {
+		handoff, err := p.Compactor.GenerateHandoff(bundle, opts.CompactOpts)
+		if err != nil {
+			return nil, fmt.Errorf("generate handoff: %w", err)
+		}
+		bundle.Handoff = handoff
+	}
+
+	hydRes, err := p.Hydrator.Hydrate(bundle, opts.HydrateOpts)
+	if err != nil {
+		return nil, fmt.Errorf("hydrate cc: %w", err)
+	}
+
+	report := &ImportReport{
+		SourcePath:    bundleDir,
+		Harness:       bundle.Manifest.Source.Harness,
+		Manifest:      bundle.Manifest,
+		EventCount:    len(bundle.Events),
+		ToolCounts:    countCanonicalTools(bundle.Events),
+		Handoff:       bundle.Handoff,
+		BundleDir:     bundleDir,
+		HydrateResult: hydRes,
+	}
+	if hydRes.OriginalTokens > 0 {
+		saved := float64(hydRes.OriginalTokens-hydRes.EstimatedTokens) / float64(hydRes.OriginalTokens) * 100.0
+		if saved < 0 {
+			saved = 0
+		}
+		report.CompressionPct = saved
+	}
+	return report, nil
+}
+
 func countCanonicalTools(events []ir.Event) map[ir.CanonicalTool]int {
 	counts := make(map[ir.CanonicalTool]int)
 	for _, ev := range events {
