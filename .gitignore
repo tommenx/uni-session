@@ -1,0 +1,6 @@
+bin/
+tmp/
+*.out
+*.test
+.DS_Store
+coverage.txt
