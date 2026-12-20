@@ -45,6 +45,7 @@ func NewDefault() *Pipeline {
 // ScanOptions controls local session discovery.
 type ScanOptions struct {
 	Source         string   // "all" | "codex" | "agy" | "workbuddy"
+	CWDFilter      string   // optional: match sessions whose CWD equals or is inside this directory
 	CodexRoots     []string // optional override
 	AGYRoots       []string // optional override
 	WorkBuddyRoots []string // optional override
@@ -99,6 +100,16 @@ func (p *Pipeline) Scan(opts ScanOptions) ([]contract.SessionSummary, error) {
 		return nil, fmt.Errorf("unsupported source filter %q (expected all|codex|agy|workbuddy)", opts.Source)
 	}
 
+	if filter := strings.TrimSpace(opts.CWDFilter); filter != "" {
+		var filtered []contract.SessionSummary
+		for _, item := range all {
+			if matchesWorkspaceFilter(item.CWD, filter) {
+				filtered = append(filtered, item)
+			}
+		}
+		all = filtered
+	}
+
 	sort.Slice(all, func(i, j int) bool {
 		return all[i].UpdatedAt > all[j].UpdatedAt
 	})
@@ -106,6 +117,35 @@ func (p *Pipeline) Scan(opts ScanOptions) ([]contract.SessionSummary, error) {
 		all = all[:opts.Limit]
 	}
 	return all, nil
+}
+
+// matchesWorkspaceFilter checks whether sessionCWD equals or is a subdirectory of filterDir
+// (resolving relative paths and symlinks best-effort, and falling back to case-cleaned prefix matching).
+func matchesWorkspaceFilter(sessionCWD, filterDir string) bool {
+	s := strings.TrimSpace(sessionCWD)
+	f := strings.TrimSpace(filterDir)
+	if s == "" || f == "" {
+		return false
+	}
+	normalize := func(p string) string {
+		if abs, err := filepath.Abs(p); err == nil {
+			p = abs
+		}
+		if resolved, err := filepath.EvalSymlinks(p); err == nil {
+			p = resolved
+		}
+		return filepath.Clean(p)
+	}
+	sn := normalize(s)
+	fn := normalize(f)
+	if sn == fn {
+		return true
+	}
+	rel, err := filepath.Rel(fn, sn)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 // ResolveSource locates a session file and its harness adapter from either a direct file path
@@ -308,6 +348,46 @@ func (p *Pipeline) ImportToCC(ref string, opts ImportOptions) (*ImportReport, er
 		report.CompressionPct = saved
 	}
 	return report, nil
+}
+
+// BatchImportResult records one item outcome in ImportWorkspaceToCC.
+type BatchImportResult struct {
+	SessionID  string        `json:"session_id"`
+	Harness    string        `json:"harness"`
+	SourcePath string        `json:"source_path"`
+	Title      string        `json:"title"`
+	Report     *ImportReport `json:"report,omitempty"`
+	Error      string        `json:"error,omitempty"`
+}
+
+// ImportWorkspaceToCC discovers sessions matching opts.ScanOptions (including CWDFilter and Limit)
+// and imports each matched session into Claude Code CLI.
+func (p *Pipeline) ImportWorkspaceToCC(opts ImportOptions) ([]BatchImportResult, error) {
+	if strings.TrimSpace(opts.ScanOptions.CWDFilter) == "" {
+		return nil, fmt.Errorf("workspace filter (--from-cwd) is required for batch workspace import")
+	}
+	summaries, err := p.Scan(opts.ScanOptions)
+	if err != nil {
+		return nil, err
+	}
+	results := make([]BatchImportResult, 0, len(summaries))
+	for _, s := range summaries {
+		itemOpts := opts
+		itemOpts.SourceHarness = s.Harness
+		rep, impErr := p.ImportToCC(s.SourcePath, itemOpts)
+		entry := BatchImportResult{
+			SessionID:  s.NativeSessionID,
+			Harness:    s.Harness,
+			SourcePath: s.SourcePath,
+			Title:      s.Title,
+			Report:     rep,
+		}
+		if impErr != nil {
+			entry.Error = impErr.Error()
+		}
+		results = append(results, entry)
+	}
+	return results, nil
 }
 
 // HydrateBundleOptions configures cloud/sandbox hydration directly from an uploaded .usession bundle directory.

@@ -65,9 +65,10 @@ func printUsage() {
 	fmt.Println(`uni-session - Cross-harness coding session migration CLI
 
 Usage:
-  uni-session scan [flags]
+  uni-session scan [--source all|codex|agy|workbuddy] [--cwd <dir>] [--limit 20] [--json]
   uni-session inspect <session-id-or-path> [flags]
   uni-session import <session-id-or-path> --to cc [flags]
+  uni-session import --from-cwd <dir> --to cc [--limit 5] [--target-cwd <dir>] [flags]
   uni-session hydrate <bundle.usession> --target-cwd <dir> [flags]
   uni-session migrate-env --from workbuddy [flags]
   uni-session serve --bundles <dir> [--static web/dist] [--addr 127.0.0.1:8787]
@@ -78,6 +79,7 @@ Usage:
 func runScan(p *pipeline.Pipeline, args []string) error {
 	fs := flag.NewFlagSet("scan", flag.ContinueOnError)
 	source := fs.String("source", "all", "source harness: all|codex|agy|workbuddy")
+	cwdFilter := fs.String("cwd", "", "filter sessions belonging to this workspace folder (exact or subdirectory)")
 	limit := fs.Int("limit", 20, "max sessions to display (0 = all)")
 	codexRoot := fs.String("codex-root", "", "override Codex sessions root")
 	agyRoot := fs.String("agy-root", "", "override AGY sessions root")
@@ -88,8 +90,9 @@ func runScan(p *pipeline.Pipeline, args []string) error {
 	}
 
 	opts := pipeline.ScanOptions{
-		Source: *source,
-		Limit:  *limit,
+		Source:    *source,
+		CWDFilter: *cwdFilter,
+		Limit:     *limit,
 	}
 	if *codexRoot != "" {
 		opts.CodexRoots = []string{*codexRoot}
@@ -115,14 +118,15 @@ func runScan(p *pipeline.Pipeline, args []string) error {
 	}
 
 	tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
-	fmt.Fprintln(tw, "HARNESS\tSESSION_ID\tUPDATED\tSIZE\tTITLE")
+	fmt.Fprintln(tw, "HARNESS\tSESSION_ID\tUPDATED\tSIZE\tWORKSPACE\tTITLE")
 	for _, s := range items {
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n",
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n",
 			s.Harness,
 			truncate(s.NativeSessionID, 36),
 			truncate(s.UpdatedAt, 19),
 			formatBytes(s.SizeBytes),
-			truncate(strings.ReplaceAll(s.Title, "\n", " "), 60),
+			truncate(s.CWD, 32),
+			truncate(strings.ReplaceAll(s.Title, "\n", " "), 48),
 		)
 	}
 	return tw.Flush()
@@ -186,7 +190,9 @@ func runInspect(p *pipeline.Pipeline, args []string) error {
 func runImport(p *pipeline.Pipeline, args []string) error {
 	fs := flag.NewFlagSet("import", flag.ContinueOnError)
 	target := fs.String("to", "cc", "target harness (currently supports cc)")
-	source := fs.String("source", "", "explicit source harness (codex|agy)")
+	source := fs.String("source", "", "explicit source harness (codex|agy|workbuddy; for --from-cwd defaults to all)")
+	fromCWD := fs.String("from-cwd", "", "batch-import sessions belonging to this source workspace folder")
+	limit := fs.Int("limit", 5, "max sessions to import when using --from-cwd (0 = all)")
 	targetCWD := fs.String("target-cwd", "", "override target workspace CWD")
 	projectsRoot := fs.String("projects-root", "", "override Claude projects dir (default ~/.claude/projects)")
 	bundleOut := fs.String("bundle-out", "", "optional directory to save .usession IR bundle")
@@ -205,16 +211,18 @@ func runImport(p *pipeline.Pipeline, args []string) error {
 	if err := fs.Parse(reordered); err != nil {
 		return err
 	}
-	if fs.NArg() < 1 {
-		return fmt.Errorf("usage: uni-session import <session-id-or-path> --to cc [flags]")
-	}
 	if strings.ToLower(*target) != "cc" {
-		return fmt.Errorf("unsupported --to target %q (POC supports cc)", *target)
+		return fmt.Errorf("unsupported --to target %q (currently supports cc)", *target)
 	}
 
-	report, err := p.ImportToCC(fs.Arg(0), pipeline.ImportOptions{
+	baseOpts := pipeline.ImportOptions{
 		SourceHarness: *source,
-		Redact:        *redact,
+		ScanOptions: pipeline.ScanOptions{
+			Source:    *source,
+			CWDFilter: *fromCWD,
+			Limit:     *limit,
+		},
+		Redact: *redact,
 		RedactOpts: contract.RedactorOptions{
 			EnableHighEntropy: *highEntropy,
 		},
@@ -235,7 +243,43 @@ func runImport(p *pipeline.Pipeline, args []string) error {
 			DryRun:          *dryRun,
 		},
 		BundleOutDir: *bundleOut,
-	})
+	}
+
+	// Workspace batch import mode (--from-cwd <dir>)
+	if strings.TrimSpace(*fromCWD) != "" {
+		if baseOpts.ScanOptions.Source == "" {
+			baseOpts.ScanOptions.Source = "all"
+		}
+		batchRes, err := p.ImportWorkspaceToCC(baseOpts)
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			return writeJSON(batchRes)
+		}
+		if len(batchRes) == 0 {
+			fmt.Printf("No sessions found for workspace %s\n", *fromCWD)
+			return nil
+		}
+		fmt.Printf("Batch imported %d session(s) from workspace %s -> Claude Code CLI\n", len(batchRes), *fromCWD)
+		tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
+		fmt.Fprintln(tw, "HARNESS\tSTATUS\tCC_SESSION_ID\tTOKENS\tRESUME_COMMAND")
+		for _, r := range batchRes {
+			if r.Error != "" {
+				fmt.Fprintf(tw, "%s\tERROR\t-\t-\t%s\n", r.Harness, truncate(r.Error, 60))
+				continue
+			}
+			h := r.Report.HydrateResult
+			fmt.Fprintf(tw, "%s\tOK\t%s\t%d->%d\t%s\n", r.Harness, h.SessionID, h.OriginalTokens, h.EstimatedTokens, h.ResumeCommand)
+		}
+		return tw.Flush()
+	}
+
+	if fs.NArg() < 1 {
+		return fmt.Errorf("usage: uni-session import <session-id-or-path> --to cc [flags]  OR  uni-session import --from-cwd <dir> --to cc [flags]")
+	}
+
+	report, err := p.ImportToCC(fs.Arg(0), baseOpts)
 	if err != nil {
 		return err
 	}

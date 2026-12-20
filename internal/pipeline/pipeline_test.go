@@ -146,3 +146,73 @@ func TestEndToEndAGYToCC(t *testing.T) {
 		t.Fatalf("unexpected handoff objective: %+v", report.Handoff)
 	}
 }
+
+func TestScanCWDFilterAndBatchWorkspaceImport(t *testing.T) {
+	tmp := t.TempDir()
+	codexDir := filepath.Join(tmp, "codex", "2026", "12", "20")
+	if err := os.MkdirAll(codexDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	repoA := filepath.Join(tmp, "ws-alpha")
+	repoASub := filepath.Join(repoA, "services", "billing")
+	repoB := filepath.Join(tmp, "ws-beta")
+	for _, d := range []string{repoA, repoASub, repoB} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeRollout := func(name, sid, cwd, msg string) {
+		p := filepath.Join(codexDir, name)
+		content := `{"timestamp":"2026-12-20T01:00:00Z","ordinal":0,"type":"session_meta","payload":{"session_id":"` + sid + `","cwd":"` + cwd + `","cli_version":"0.172.0"}}` + "\n" +
+			`{"timestamp":"2026-12-20T01:00:01Z","ordinal":1,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"` + msg + `"}]}}` + "\n" +
+			`{"timestamp":"2026-12-20T01:00:02Z","ordinal":2,"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Done."}]}}` + "\n"
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeRollout("rollout-a1.jsonl", "sid-a1", repoA, "Alpha root task")
+	writeRollout("rollout-a2.jsonl", "sid-a2", repoASub, "Alpha sub-service task")
+	writeRollout("rollout-b1.jsonl", "sid-b1", repoB, "Beta unrelated task")
+
+	p := NewDefault()
+	filtered, err := p.Scan(ScanOptions{
+		Source:     "codex",
+		CodexRoots: []string{filepath.Join(tmp, "codex")},
+		CWDFilter:  repoA,
+	})
+	if err != nil {
+		t.Fatalf("Scan with CWDFilter failed: %v", err)
+	}
+	if len(filtered) != 2 {
+		t.Fatalf("expected 2 sessions under ws-alpha (exact + subdir), got %d: %+v", len(filtered), filtered)
+	}
+
+	batch, err := p.ImportWorkspaceToCC(ImportOptions{
+		ScanOptions: ScanOptions{
+			Source:     "codex",
+			CodexRoots: []string{filepath.Join(tmp, "codex")},
+			CWDFilter:  repoA,
+			Limit:      5,
+		},
+		Redact:      true,
+		CompactOpts: contract.CompactOptions{Mode: "rule"},
+		HydrateOpts: contract.HydrateOptions{
+			TargetCWD:    "/workspace/alpha-cloud",
+			ProjectsRoot: filepath.Join(tmp, "cc-proj"),
+			CheckDrift:   false,
+		},
+	})
+	if err != nil {
+		t.Fatalf("ImportWorkspaceToCC failed: %v", err)
+	}
+	if len(batch) != 2 {
+		t.Fatalf("expected 2 batch imported sessions, got %d", len(batch))
+	}
+	for _, r := range batch {
+		if r.Error != "" || r.Report == nil || r.Report.HydrateResult.EncodedCWD != "-workspace-alpha-cloud" {
+			t.Fatalf("unexpected batch result: %+v", r)
+		}
+	}
+}
