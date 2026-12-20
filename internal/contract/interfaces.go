@@ -87,6 +87,7 @@ type HydrateOptions struct {
 	RecentTurns        int    // default 3
 	MaxRecentTokens    int    // approximate token budget for recent turns (default 8000)
 	MaxToolOutputBytes int    // default 20480 (20KB)
+	NoCompact          bool   // when true, disable Mode A compaction and replay full history without compact_boundary
 	CheckDrift         bool   // run git drift check against TargetCWD
 	DryRun             bool   // synthesize and validate without writing to disk
 }
@@ -97,6 +98,7 @@ type HydrateResult struct {
 	EncodedCWD        string      `json:"encoded_cwd"`
 	OutputPath        string      `json:"output_path"`
 	ResumeCommand     string      `json:"resume_command"`
+	Compacted         bool        `json:"compacted"`
 	LineCount         int         `json:"line_count"`
 	EstimatedTokens   int         `json:"estimated_tokens"`
 	OriginalTokens    int         `json:"original_tokens"`

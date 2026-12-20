@@ -2,6 +2,7 @@ package cc
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -968,5 +969,120 @@ func TestCrossMachinePathRemapping(t *testing.T) {
 	}
 	if b.Handoff.TouchedFiles[0].Path != "/Users/dev/projects/order-saga/pkg/saga/orchestrator.go" {
 		t.Fatalf("original bundle must not be mutated")
+	}
+}
+
+func TestHydrateNoCompactFullReplayPreservesAllTurnsAndSafety(t *testing.T) {
+	// Build a 6-turn session with reasoning, native Read tool, proprietary tool, and cross-OS path.
+	var events []ir.Event
+	seq := 0
+	prev := ""
+	add := func(kind ir.EventKind, role string, payload ir.EventPayload, portable bool) {
+		seq++
+		id := fmt.Sprintf("e_%03d", seq)
+		events = append(events, ir.Event{
+			EventID:       id,
+			ParentEventID: prev,
+			Seq:           seq,
+			Timestamp:     fmt.Sprintf("2026-12-20T01:00:%02dZ", seq),
+			Kind:          kind,
+			Role:          role,
+			Payload:       payload,
+			Portability:   ir.Portability{PortableToAPI: portable, ReplayableAsNative: portable},
+		})
+		prev = id
+	}
+
+	for turn := 1; turn <= 6; turn++ {
+		add(ir.KindUserMessage, "user", ir.EventPayload{
+			Text: fmt.Sprintf("TURN_%d_MARKER: check /Users/dev/app/file_%d.go", turn, turn),
+		}, true)
+		add(ir.KindReasoning, "assistant", ir.EventPayload{
+			Text: fmt.Sprintf("Private reasoning for turn %d", turn),
+		}, false)
+		if turn == 2 {
+			add(ir.KindToolCall, "assistant", ir.EventPayload{
+				CallID:        "c_read_2",
+				CanonicalTool: ir.ToolFileRead,
+				RawToolName:   "read_file",
+				CanonicalArgs: map[string]any{"path": "/Users/dev/app/file_2.go"},
+			}, true)
+			add(ir.KindToolResult, "tool", ir.EventPayload{
+				CallID:     "c_read_2",
+				Status:     "ok",
+				OutputText: "package app\n",
+			}, true)
+		}
+		if turn == 4 {
+			add(ir.KindToolCall, "assistant", ir.EventPayload{
+				CallID:        "c_swarm_4",
+				CanonicalTool: ir.ToolSubagentCall,
+				RawToolName:   "swarm",
+				CanonicalArgs: map[string]any{"action": "status"},
+			}, false)
+			add(ir.KindToolResult, "tool", ir.EventPayload{
+				CallID:     "c_swarm_4",
+				Status:     "ok",
+				OutputText: "idle",
+			}, false)
+		}
+		add(ir.KindAssistantMessage, "assistant", ir.EventPayload{
+			Text: fmt.Sprintf("Completed turn %d cleanly.", turn),
+		}, true)
+	}
+
+	b := &ir.Bundle{
+		Manifest: ir.Manifest{
+			SchemaVersion: ir.SchemaVersion,
+			UniSessionID:  "us_nocompact_001",
+			Source:        ir.SourceInfo{Harness: "codex", NativeSessionID: "sess_nocompact"},
+			Workspace:     ir.WorkspaceInfo{CWD: "/Users/dev/app", GitBranch: "main"},
+		},
+		Events: events,
+	}
+
+	res, err := New().Hydrate(b, contract.HydrateOptions{
+		TargetCWD:       "/workspace/app",
+		ProjectsRoot:    t.TempDir(),
+		RecentTurns:     2,   // must be ignored when NoCompact=true
+		MaxRecentTokens: 100, // must be ignored when NoCompact=true
+		NoCompact:       true,
+		DryRun:          true,
+	})
+	if err != nil {
+		t.Fatalf("Hydrate(NoCompact=true) failed: %v", err)
+	}
+	if res.Compacted {
+		t.Fatalf("expected Compacted=false when NoCompact=true")
+	}
+	if res.FallbackTriggered {
+		t.Fatalf("unexpected fallback: %s", res.FallbackReason)
+	}
+	if err := ValidateCCLines(res.JSONLLines); err != nil {
+		t.Fatalf("ValidateCCLines failed on NoCompact output: %v", err)
+	}
+
+	joined := strings.Join(res.JSONLLines, "\n")
+	if strings.Contains(joined, "compact_boundary") || strings.Contains(joined, "isCompactSummary") {
+		t.Fatalf("NoCompact output must not contain compact_boundary or isCompactSummary")
+	}
+	if strings.Contains(joined, `"type":"thinking"`) {
+		t.Fatalf("NoCompact output must never emit thinking blocks")
+	}
+	for turn := 1; turn <= 6; turn++ {
+		marker := fmt.Sprintf("TURN_%d_MARKER", turn)
+		if !strings.Contains(joined, marker) {
+			t.Fatalf("NoCompact dropped %s", marker)
+		}
+	}
+	if !strings.Contains(joined, "/workspace/app/file_2.go") {
+		t.Fatalf("expected cross-OS path remapping inside NoCompact output")
+	}
+
+	// Verify ValidateCCLines still rejects invalid uncompressed lines (e.g. thinking block or non-null root parent).
+	badLines := append([]string(nil), res.JSONLLines...)
+	badLines[0] = strings.Replace(badLines[0], `"parentUuid":null`, `"parentUuid":"dangling"`, 1)
+	if err := ValidateCCLines(badLines); err == nil {
+		t.Fatalf("expected ValidateCCLines to reject uncompressed root with non-null parentUuid")
 	}
 }

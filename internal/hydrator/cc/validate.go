@@ -19,18 +19,20 @@ type parsedCCLine struct {
 }
 
 // ValidateCCLines performs strict pre-flight validation of synthesized Claude Code CLI JSONL lines.
-// It verifies:
-//   - Every line is valid JSON object with a unique non-empty uuid
-//   - Line 1 is system/compact_boundary with parentUuid == null
-//   - Line 2 is user with isCompactSummary == true and parentUuid == line 1 uuid
+// It supports both:
+//   - Mode A (compacted): Line 1 is system/compact_boundary (parentUuid == null) and Line 2 is user/isCompactSummary == true.
+//   - Full Replay (uncompressed): Line 1 is a normal user message (parentUuid == null, isCompactSummary == false).
+//
+// In both modes, it strictly enforces:
+//   - Every line is a valid JSON object with a unique non-empty uuid
 //   - No dangling parentUuid references and no cycles
 //   - Zero thinking / redacted_thinking content blocks anywhere
 //   - Every tool_use.name is in AllowedCCTools (Read, Edit, Write, Bash, Grep, Glob)
 //   - Strict 1:1 pairing between assistant tool_use.id and the immediately following user tool_result.tool_use_id
 //   - Strict role alternation (no two consecutive conversation user/assistant entries of the same type)
 func ValidateCCLines(lines []string) error {
-	if len(lines) < 2 {
-		return fmt.Errorf("cc validation failed: expected at least 2 lines (compact_boundary + isCompactSummary), got %d", len(lines))
+	if len(lines) < 1 {
+		return fmt.Errorf("cc validation failed: expected at least 1 line, got %d", len(lines))
 	}
 
 	var issues []string
@@ -141,23 +143,33 @@ func ValidateCCLines(lines []string) error {
 		parsed = append(parsed, p)
 	}
 
-	// Validate Line 1 and Line 2 invariants if both parsed.
+	// Validate Line 1 (and Line 2 for compacted mode).
 	if len(parsed) >= 1 {
 		first := parsed[0]
-		if first.entryType != "system" || first.subtype != "compact_boundary" {
-			issues = append(issues, fmt.Sprintf("line 1: expected type=\"system\" subtype=\"compact_boundary\", got type=%q subtype=%q", first.entryType, first.subtype))
-		}
-		if first.hasParent {
-			issues = append(issues, fmt.Sprintf("line 1: compact_boundary must have parentUuid=null, got %q", first.parentUUID))
-		}
-	}
-	if len(parsed) >= 2 {
-		second := parsed[1]
-		if second.entryType != "user" || !second.isCompactSummary {
-			issues = append(issues, fmt.Sprintf("line 2: expected type=\"user\" isCompactSummary=true, got type=%q isCompactSummary=%v", second.entryType, second.isCompactSummary))
-		}
-		if len(parsed) >= 1 && parsed[0].uuid != "" && second.parentUUID != parsed[0].uuid {
-			issues = append(issues, fmt.Sprintf("line 2: parentUuid %q must reference line 1 uuid %q", second.parentUUID, parsed[0].uuid))
+		isCompactedHeader := first.entryType == "system" && first.subtype == "compact_boundary"
+		isFullReplayHeader := first.entryType == "user" && !first.isCompactSummary
+
+		if isCompactedHeader {
+			if first.hasParent {
+				issues = append(issues, fmt.Sprintf("line 1: compact_boundary must have parentUuid=null, got %q", first.parentUUID))
+			}
+			if len(parsed) < 2 {
+				issues = append(issues, "line 2: compacted session must include isCompactSummary user line after compact_boundary")
+			} else {
+				second := parsed[1]
+				if second.entryType != "user" || !second.isCompactSummary {
+					issues = append(issues, fmt.Sprintf("line 2: expected type=\"user\" isCompactSummary=true, got type=%q isCompactSummary=%v", second.entryType, second.isCompactSummary))
+				}
+				if first.uuid != "" && second.parentUUID != first.uuid {
+					issues = append(issues, fmt.Sprintf("line 2: parentUuid %q must reference line 1 uuid %q", second.parentUUID, first.uuid))
+				}
+			}
+		} else if isFullReplayHeader {
+			if first.hasParent {
+				issues = append(issues, fmt.Sprintf("line 1: initial user entry must have parentUuid=null, got %q", first.parentUUID))
+			}
+		} else {
+			issues = append(issues, fmt.Sprintf("line 1: expected system/compact_boundary or root user entry (isCompactSummary=false), got type=%q subtype=%q isCompactSummary=%v", first.entryType, first.subtype, first.isCompactSummary))
 		}
 	}
 

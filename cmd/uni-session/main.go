@@ -190,8 +190,9 @@ func runImport(p *pipeline.Pipeline, args []string) error {
 	targetCWD := fs.String("target-cwd", "", "override target workspace CWD")
 	projectsRoot := fs.String("projects-root", "", "override Claude projects dir (default ~/.claude/projects)")
 	bundleOut := fs.String("bundle-out", "", "optional directory to save .usession IR bundle")
-	recentTurns := fs.Int("recent-turns", 3, "number of recent turns to replay")
-	maxRecentTokens := fs.Int("max-recent-tokens", 8000, "token budget for recent turns")
+	recentTurns := fs.Int("recent-turns", 3, "number of recent turns to replay (compacted mode)")
+	maxRecentTokens := fs.Int("max-recent-tokens", 8000, "token budget for recent turns (compacted mode)")
+	compact := fs.Bool("compact", true, "compress history via compact_boundary + Handoff (set --compact=false for full uncompressed replay)")
 	redact := fs.Bool("redact", true, "apply local secret redaction before output")
 	highEntropy := fs.Bool("high-entropy", true, "enable high-entropy secret detection")
 	checkDrift := fs.Bool("check-drift", true, "run git workspace drift check")
@@ -229,6 +230,7 @@ func runImport(p *pipeline.Pipeline, args []string) error {
 			ProjectsRoot:    *projectsRoot,
 			RecentTurns:     *recentTurns,
 			MaxRecentTokens: *maxRecentTokens,
+			NoCompact:       !*compact,
 			CheckDrift:      *checkDrift,
 			DryRun:          *dryRun,
 		},
@@ -246,6 +248,11 @@ func runImport(p *pipeline.Pipeline, args []string) error {
 	fmt.Printf("Imported %s session -> Claude Code CLI\n", report.Harness)
 	fmt.Printf("  Source:       %s\n", report.SourcePath)
 	fmt.Printf("  CC Session:   %s\n", h.SessionID)
+	modeLabel := "compacted (Mode A)"
+	if !h.Compacted {
+		modeLabel = "full uncompressed replay (--compact=false)"
+	}
+	fmt.Printf("  Mode:         %s\n", modeLabel)
 	fmt.Printf("  Output JSONL: %s\n", h.OutputPath)
 	fmt.Printf("  Lines:        %d (Fallback: %v)\n", h.LineCount, h.FallbackTriggered)
 	fmt.Printf("  Tokens:       ~%d -> ~%d (%.1f%% saved)\n", h.OriginalTokens, h.EstimatedTokens, report.CompressionPct)
@@ -269,8 +276,9 @@ func runHydrate(p *pipeline.Pipeline, args []string) error {
 	fs := flag.NewFlagSet("hydrate", flag.ContinueOnError)
 	targetCWD := fs.String("target-cwd", "", "target workspace CWD inside local/cloud sandbox")
 	projectsRoot := fs.String("projects-root", "", "override Claude projects dir (default ~/.claude/projects)")
-	recentTurns := fs.Int("recent-turns", 3, "number of recent turns to replay")
-	maxRecentTokens := fs.Int("max-recent-tokens", 8000, "token budget for recent turns")
+	recentTurns := fs.Int("recent-turns", 3, "number of recent turns to replay (compacted mode)")
+	maxRecentTokens := fs.Int("max-recent-tokens", 8000, "token budget for recent turns (compacted mode)")
+	compact := fs.Bool("compact", true, "compress history via compact_boundary + Handoff (set --compact=false for full uncompressed replay)")
 	checkDrift := fs.Bool("check-drift", true, "run git workspace drift check")
 	recompact := fs.Bool("recompact", false, "regenerate handoff.json before hydrating")
 	compactMode := fs.String("compact-mode", "rule", "compactor mode if recompacting: rule|llm")
@@ -297,6 +305,7 @@ func runHydrate(p *pipeline.Pipeline, args []string) error {
 			ProjectsRoot:    *projectsRoot,
 			RecentTurns:     *recentTurns,
 			MaxRecentTokens: *maxRecentTokens,
+			NoCompact:       !*compact,
 			CheckDrift:      *checkDrift,
 			DryRun:          *dryRun,
 		},
@@ -311,6 +320,11 @@ func runHydrate(p *pipeline.Pipeline, args []string) error {
 	fmt.Printf("Hydrated uploaded bundle (%s) -> Claude Code CLI\n", report.Harness)
 	fmt.Printf("  Bundle:       %s\n", report.BundleDir)
 	fmt.Printf("  CC Session:   %s\n", h.SessionID)
+	modeLabel := "compacted (Mode A)"
+	if !h.Compacted {
+		modeLabel = "full uncompressed replay (--compact=false)"
+	}
+	fmt.Printf("  Mode:         %s\n", modeLabel)
 	fmt.Printf("  Output JSONL: %s\n", h.OutputPath)
 	fmt.Printf("  Tokens:       ~%d -> ~%d (%.1f%% saved)\n", h.OriginalTokens, h.EstimatedTokens, report.CompressionPct)
 	if h.Drift.Checked {
@@ -440,6 +454,7 @@ func reorderFlagsFirst(args []string) []string {
 		"--skills": true, "-skills": true,
 		"--overwrite": true, "-overwrite": true,
 		"--recompact": true, "-recompact": true,
+		"--compact": true, "-compact": true,
 	}
 	for i := 0; i < len(args); i++ {
 		a := args[i]

@@ -102,24 +102,59 @@ func (h *Hydrator) hydrateWithValidator(bundle *ir.Bundle, opts contract.Hydrate
 		handoffMD += "\n\n## Cross-Machine Workspace Remapping\n" + remapNote
 	}
 
-	// Compile recent turns safely.
+	// Compile conversation messages:
+	// - Default (NoCompact == false): Mode A compacted handoff + last N turns within token budget.
+	// - Full Replay (NoCompact == true): replay ALL turns safely without compact_boundary/isCompactSummary.
 	var warnings []string
-	recentMsgs, turnWarnings := buildRecentMessages(remappedBundle.Events, recentTurnsLimit, maxRecentTokens, maxToolOutputBytes)
-	warnings = append(warnings, turnWarnings...)
-
+	var lines []string
+	var postTokens int
+	compacted := !opts.NoCompact
 	baseTime := time.Now().UTC()
 
-	// Synthesize Mode A JSONL lines (boundary + summary + anchor + recent turns).
-	lines, postTokens, err := synthesizeCCLines(synthesisInput{
-		sessionID:   sessionID,
-		cwd:         targetCWD,
-		ccVersion:   ccVersion,
-		gitBranch:   gitBranch,
-		handoffMD:   handoffMD,
-		preTokens:   origTokens,
-		recentMsgs:  recentMsgs,
-		baseTimeUTC: baseTime,
-	})
+	if opts.NoCompact {
+		allMsgs, turnWarnings := buildAllMessages(remappedBundle.Events, maxToolOutputBytes)
+		warnings = append(warnings, turnWarnings...)
+		if len(allMsgs) == 0 {
+			// Empty conversation bundle: fall back gracefully to compacted Handoff synthesis so output is valid.
+			compacted = true
+			warnings = append(warnings, "no replayable conversation turns found under NoCompact; falling back to handoff summary")
+			lines, postTokens, err = synthesizeCCLines(synthesisInput{
+				sessionID:   sessionID,
+				cwd:         targetCWD,
+				ccVersion:   ccVersion,
+				gitBranch:   gitBranch,
+				handoffMD:   handoffMD,
+				preTokens:   origTokens,
+				recentMsgs:  nil,
+				baseTimeUTC: baseTime,
+			})
+		} else {
+			notice := buildUncompressedHeaderNotice(remappedBundle, targetCWD, drift, remapNote)
+			lines, postTokens, err = synthesizeFullCCLines(synthesisInput{
+				sessionID:   sessionID,
+				cwd:         targetCWD,
+				ccVersion:   ccVersion,
+				gitBranch:   gitBranch,
+				handoffMD:   notice,
+				preTokens:   origTokens,
+				recentMsgs:  allMsgs,
+				baseTimeUTC: baseTime,
+			})
+		}
+	} else {
+		recentMsgs, turnWarnings := buildRecentMessages(remappedBundle.Events, recentTurnsLimit, maxRecentTokens, maxToolOutputBytes)
+		warnings = append(warnings, turnWarnings...)
+		lines, postTokens, err = synthesizeCCLines(synthesisInput{
+			sessionID:   sessionID,
+			cwd:         targetCWD,
+			ccVersion:   ccVersion,
+			gitBranch:   gitBranch,
+			handoffMD:   handoffMD,
+			preTokens:   origTokens,
+			recentMsgs:  recentMsgs,
+			baseTimeUTC: baseTime,
+		})
+	}
 	if err != nil {
 		return nil, fmt.Errorf("hydrator: synthesize lines: %w", err)
 	}
@@ -129,6 +164,7 @@ func (h *Hydrator) hydrateWithValidator(bundle *ir.Bundle, opts contract.Hydrate
 	fallbackReason := ""
 	if valErr := preflight(lines); valErr != nil {
 		fallbackTriggered = true
+		compacted = true
 		fallbackReason = valErr.Error()
 		warnings = append(warnings, fmt.Sprintf("pre-flight validation failed (%s); falling back to handoff-only synthesis", valErr.Error()))
 
@@ -164,6 +200,7 @@ func (h *Hydrator) hydrateWithValidator(bundle *ir.Bundle, opts contract.Hydrate
 		EncodedCWD:        encodedCWD,
 		OutputPath:        outputPath,
 		ResumeCommand:     "claude --resume " + sessionID,
+		Compacted:         compacted,
 		LineCount:         len(lines),
 		EstimatedTokens:   postTokens,
 		OriginalTokens:    origTokens,
@@ -592,6 +629,159 @@ func buildRecentMessages(events []ir.Event, maxTurns, maxTokens, maxToolOutputBy
 	// Belt-and-suspenders check: ensure no consecutive same-role messages exist across turn boundaries.
 	result = enforceAlternation(result)
 	return result, warnings
+}
+
+// buildAllMessages compiles every conversation turn without dropping older turns or applying a
+// recent-turn token budget (used when HydrateOptions.NoCompact is true). Protocol safety rules
+// (no fake thinking, CC tool allowlist, strict tool_use/tool_result pairing, and per-output size cap)
+// still apply.
+func buildAllMessages(events []ir.Event, maxToolOutputBytes int) ([]compiledMsg, []string) {
+	if len(events) == 0 {
+		return nil, nil
+	}
+	turns := splitIRTurns(events)
+	if len(turns) == 0 {
+		return nil, nil
+	}
+	var warnings []string
+	toolCounter := 0
+	var result []compiledMsg
+	for _, t := range turns {
+		ct, w := compileIRTurn(t, &toolCounter, maxToolOutputBytes)
+		warnings = append(warnings, w...)
+		if len(ct.msgs) > 0 {
+			result = append(result, ct.msgs...)
+		}
+	}
+	result = enforceAlternation(result)
+	return result, warnings
+}
+
+func buildUncompressedHeaderNotice(bundle *ir.Bundle, targetCWD string, drift contract.DriftStatus, remapNote string) string {
+	var parts []string
+	m := bundle.Manifest
+	parts = append(parts, fmt.Sprintf("Imported full uncompressed session from %s (session %s, workspace %s).",
+		nonEmptyOr(m.Source.Harness, "unknown"), nonEmptyOr(m.Source.NativeSessionID, m.UniSessionID), targetCWD))
+	if remapNote != "" {
+		parts = append(parts, remapNote)
+	}
+	if drift.Checked && drift.HasDrift && drift.SummaryNote != "" {
+		parts = append(parts, "Workspace Drift Notice: "+drift.SummaryNote)
+	}
+	return "<imported_session_notice>\n" + strings.Join(parts, "\n") + "\n</imported_session_notice>"
+}
+
+// synthesizeFullCCLines builds an uncompressed Claude Code JSONL transcript starting directly
+// from the first user message (parentUuid: null) without compact_boundary or isCompactSummary.
+func synthesizeFullCCLines(in synthesisInput) ([]string, int, error) {
+	msgs := make([]compiledMsg, len(in.recentMsgs))
+	copy(msgs, in.recentMsgs)
+
+	// Ensure the conversation starts with a user message.
+	if len(msgs) == 0 || msgs[0].role != "user" {
+		msgs = append([]compiledMsg{{
+			role:      "user",
+			userText:  in.handoffMD,
+			estTokens: estimateTokens(in.handoffMD),
+		}}, msgs...)
+	} else if in.handoffMD != "" && len(msgs[0].toolResults) == 0 {
+		msgs[0].userText = in.handoffMD + "\n\n" + msgs[0].userText
+		msgs[0].estTokens += estimateTokens(in.handoffMD)
+	}
+
+	// Ensure alternating roles after any header injection.
+	msgs = enforceAlternation(msgs)
+
+	tsIdx := 0
+	nextTimestamp := func() string {
+		t := in.baseTimeUTC.Add(time.Duration(tsIdx) * time.Millisecond)
+		tsIdx++
+		return t.Format("2006-01-02T15:04:05.000Z")
+	}
+
+	entries := make([]ccEntry, 0, len(msgs))
+	var prevUUID *string
+	msgSeq := 0
+	postTokens := 0
+	for _, m := range msgs {
+		u, err := newUUIDv4()
+		if err != nil {
+			return nil, 0, err
+		}
+		var parentCopy *string
+		if prevUUID != nil {
+			p := *prevUUID
+			parentCopy = &p
+		}
+		postTokens += m.estTokens
+
+		var entry ccEntry
+		if m.role == "user" {
+			var content any
+			if len(m.toolResults) > 0 {
+				content = m.toolResults
+			} else {
+				content = m.userText
+			}
+			entry = ccEntry{
+				ParentUUID:  parentCopy,
+				IsSidechain: false,
+				Type:        "user",
+				Message: ccUserMessage{
+					Role:    "user",
+					Content: content,
+				},
+				UUID:       u,
+				Timestamp:  nextTimestamp(),
+				UserType:   "external",
+				Entrypoint: "cli",
+				CWD:        in.cwd,
+				SessionID:  in.sessionID,
+				Version:    in.ccVersion,
+				GitBranch:  in.gitBranch,
+			}
+		} else {
+			msgSeq++
+			stopReason := m.stopReason
+			if stopReason == "" {
+				stopReason = "end_turn"
+			}
+			entry = ccEntry{
+				ParentUUID:  parentCopy,
+				IsSidechain: false,
+				Type:        "assistant",
+				Message: ccAssistantMessage{
+					ID:         fmt.Sprintf("msg_imp_%03d", msgSeq),
+					Type:       "message",
+					Role:       "assistant",
+					Model:      defaultAnchorModel,
+					Content:    m.asstBlocks,
+					StopReason: stopReason,
+				},
+				UUID:       u,
+				Timestamp:  nextTimestamp(),
+				UserType:   "external",
+				Entrypoint: "cli",
+				CWD:        in.cwd,
+				SessionID:  in.sessionID,
+				Version:    in.ccVersion,
+				GitBranch:  in.gitBranch,
+			}
+		}
+		entries = append(entries, entry)
+		uCopy := u
+		prevUUID = &uCopy
+	}
+
+	lines := make([]string, 0, len(entries))
+	for _, e := range entries {
+		b, err := json.Marshal(e)
+		if err != nil {
+			return nil, 0, err
+		}
+		lines = append(lines, string(b))
+	}
+	return lines, postTokens, nil
 }
 
 func splitIRTurns(events []ir.Event) []irTurn {
