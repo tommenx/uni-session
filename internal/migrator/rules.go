@@ -54,7 +54,8 @@ func (m *Migrator) migrateRules(opts Options, redactEngine *redactor.Engine, rep
 		}
 	}
 
-	block := renderMigratedRulesBlock(sources)
+	startMarker, endMarker, harnessLabel := markersForHarness(opts.FromHarness)
+	block := renderMigratedRulesBlock(sources, startMarker, endMarker, harnessLabel)
 
 	existingBytes, readErr := os.ReadFile(opts.TargetClaudeMD)
 	var (
@@ -67,7 +68,7 @@ func (m *Migrator) migrateRules(opts Options, redactEngine *redactor.Engine, rep
 	switch {
 	case readErr == nil:
 		existing := string(existingBytes)
-		merged, state, warn := upsertMarkerBlock(existing, block)
+		merged, state, warn := upsertMarkerBlock(existing, block, startMarker, endMarker, harnessLabel)
 		if warn != "" {
 			report.Warnings = append(report.Warnings, warn)
 		}
@@ -116,6 +117,97 @@ func (m *Migrator) migrateRules(opts Options, redactEngine *redactor.Engine, rep
 }
 
 func collectRuleSources(opts Options) ([]ruleSource, error) {
+	switch opts.FromHarness {
+	case "codex":
+		return collectCodexRuleSources(opts)
+	case "agy":
+		return collectAGYRuleSources(opts)
+	default:
+		return collectWorkBuddyRuleSources(opts)
+	}
+}
+
+func collectCodexRuleSources(opts Options) ([]ruleSource, error) {
+	var sources []ruleSource
+	seen := map[string]bool{}
+	addFile := func(path, name, section string) error {
+		clean := filepath.Clean(path)
+		if seen[clean] {
+			return nil
+		}
+		content, ok, err := readNonEmptyMarkdown(clean)
+		if err != nil || !ok {
+			return err
+		}
+		seen[clean] = true
+		sources = append(sources, ruleSource{
+			Category: CategoryRules,
+			Name:     name,
+			Section:  section,
+			Path:     clean,
+			Content:  content,
+		})
+		return nil
+	}
+
+	if err := addFile(filepath.Join(opts.CodexRoot, "AGENTS.md"), "codex/AGENTS.md", "Global Rule: ~/.codex/AGENTS.md"); err != nil {
+		return nil, err
+	}
+	if opts.ProjectDir != "" {
+		if err := addFile(filepath.Join(opts.ProjectDir, "AGENTS.md"), "AGENTS.md", "Project Rule: AGENTS.md"); err != nil {
+			return nil, err
+		}
+	}
+	return sources, nil
+}
+
+func collectAGYRuleSources(opts Options) ([]ruleSource, error) {
+	var sources []ruleSource
+	seen := map[string]bool{}
+	addFile := func(path, name, section string) error {
+		clean := filepath.Clean(path)
+		if seen[clean] {
+			return nil
+		}
+		content, ok, err := readNonEmptyMarkdown(clean)
+		if err != nil || !ok {
+			return err
+		}
+		seen[clean] = true
+		sources = append(sources, ruleSource{
+			Category: CategoryRules,
+			Name:     name,
+			Section:  section,
+			Path:     clean,
+			Content:  content,
+		})
+		return nil
+	}
+
+	candidates := []struct{ path, name, section string }{
+		{filepath.Join(opts.AGYRoot, "GEMINI.md"), "gemini/GEMINI.md", "Global Rule: GEMINI.md"},
+		{filepath.Join(opts.AGYRoot, "antigravity", "GEMINI.md"), "antigravity/GEMINI.md", "Global Rule: antigravity/GEMINI.md"},
+		{filepath.Join(opts.AGYRoot, "antigravity-cli", "GEMINI.md"), "antigravity-cli/GEMINI.md", "Global Rule: antigravity-cli/GEMINI.md"},
+	}
+	for _, c := range candidates {
+		if err := addFile(c.path, c.name, c.section); err != nil {
+			return nil, err
+		}
+	}
+	if opts.ProjectDir != "" {
+		for _, c := range []struct{ path, name, section string }{
+			{filepath.Join(opts.ProjectDir, "GEMINI.md"), "GEMINI.md", "Project Rule: GEMINI.md"},
+			{filepath.Join(opts.ProjectDir, ".gemini", "GEMINI.md"), ".gemini/GEMINI.md", "Project Rule: .gemini/GEMINI.md"},
+		} {
+			if err := addFile(c.path, c.name, c.section); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return sources, nil
+}
+
+func collectWorkBuddyRuleSources(opts Options) ([]ruleSource, error) {
 	var sources []ruleSource
 
 	// 1. Global WorkBuddy persona/rules: USER.md, SOUL.md, IDENTITY.md, BOOTSTRAP.md.
@@ -246,12 +338,12 @@ func readNonEmptyMarkdown(path string) (string, bool, error) {
 	return trimmed, true, nil
 }
 
-func renderMigratedRulesBlock(sources []ruleSource) string {
+func renderMigratedRulesBlock(sources []ruleSource, startMarker, endMarker, harnessLabel string) string {
 	var b strings.Builder
-	b.WriteString(StartMarker)
+	b.WriteString(startMarker)
 	b.WriteString("\n")
-	b.WriteString("# Migrated WorkBuddy Rules & Memory\n\n")
-	b.WriteString("> Auto-migrated from WorkBuddy by `uni-session`. User content outside these markers is preserved across re-runs.\n")
+	b.WriteString(fmt.Sprintf("# Migrated %s Rules & Memory\n\n", harnessLabel))
+	b.WriteString(fmt.Sprintf("> Auto-migrated from %s by `uni-session`. User content outside these markers is preserved across re-runs.\n", harnessLabel))
 
 	for _, src := range sources {
 		b.WriteString("\n## ")
@@ -261,20 +353,20 @@ func renderMigratedRulesBlock(sources []ruleSource) string {
 		b.WriteString("\n")
 	}
 
-	b.WriteString(EndMarker)
+	b.WriteString(endMarker)
 	return b.String()
 }
 
-// upsertMarkerBlock replaces the existing StartMarker..EndMarker region in existing,
+// upsertMarkerBlock replaces the existing startMarker..endMarker region in existing,
 // or appends block cleanly if no markers exist.
 // Returned state is one of: "unchanged", "updated", "merged".
-func upsertMarkerBlock(existing, block string) (string, string, string) {
-	startIdx := strings.Index(existing, StartMarker)
+func upsertMarkerBlock(existing, block, startMarker, endMarker, harnessLabel string) (string, string, string) {
+	startIdx := strings.Index(existing, startMarker)
 	if startIdx >= 0 {
-		searchFrom := startIdx + len(StartMarker)
-		relEnd := strings.Index(existing[searchFrom:], EndMarker)
+		searchFrom := startIdx + len(startMarker)
+		relEnd := strings.Index(existing[searchFrom:], endMarker)
 		if relEnd >= 0 {
-			endIdx := searchFrom + relEnd + len(EndMarker)
+			endIdx := searchFrom + relEnd + len(endMarker)
 			updated := existing[:startIdx] + block + existing[endIdx:]
 			if updated == existing {
 				return existing, "unchanged", ""
@@ -282,7 +374,7 @@ func upsertMarkerBlock(existing, block string) (string, string, string) {
 			return updated, "updated", ""
 		}
 		// Unclosed start marker: preserve all existing text and append a clean block.
-		warn := "existing CLAUDE.md contains an unclosed WorkBuddy migration start marker; appended a fresh block without modifying existing content"
+		warn := fmt.Sprintf("existing CLAUDE.md contains an unclosed %s migration start marker; appended a fresh block without modifying existing content", harnessLabel)
 		return appendBlockCleanly(existing, block), "merged", warn
 	}
 

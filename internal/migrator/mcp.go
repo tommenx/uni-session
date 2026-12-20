@@ -156,6 +156,61 @@ func (m *Migrator) migrateMCP(opts Options, redactEngine *redactor.Engine, repor
 }
 
 func collectMCPCandidates(opts Options, report *Report) ([]mcpCandidate, error) {
+	switch opts.FromHarness {
+	case "codex":
+		return parseCodexMCPConfig(filepath.Join(opts.CodexRoot, "config.toml"), report)
+	case "agy":
+		return collectAGYMCPCandidates(opts)
+	default:
+		return collectWorkBuddyMCPCandidates(opts, report)
+	}
+}
+
+func collectAGYMCPCandidates(opts Options) ([]mcpCandidate, error) {
+	byName := map[string]mcpCandidate{}
+	files := []struct {
+		path   string
+		origin string
+	}{
+		{filepath.Join(opts.AGYRoot, "antigravity", "mcp_config.json"), "agy mcp_config.json"},
+		{filepath.Join(opts.AGYRoot, "antigravity-cli", "mcp_config.json"), "agy-cli mcp_config.json"},
+		{filepath.Join(opts.AGYRoot, "antigravity-cli", "settings.json"), "agy-cli settings.json"},
+		{filepath.Join(opts.AGYRoot, "settings.json"), "gemini settings.json"},
+	}
+	for _, f := range files {
+		servers, err := readMCPServersFile(f.path)
+		if err != nil {
+			return nil, err
+		}
+		for name, raw := range servers {
+			cleanName := strings.TrimSpace(name)
+			if cleanName == "" {
+				continue
+			}
+			if _, exists := byName[cleanName]; !exists {
+				byName[cleanName] = mcpCandidate{
+					Name:          cleanName,
+					SourcePath:    f.path,
+					Origin:        f.origin,
+					Raw:           raw,
+					IgnoreDisable: false,
+				}
+			}
+		}
+	}
+	names := make([]string, 0, len(byName))
+	for name := range byName {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	res := make([]mcpCandidate, 0, len(names))
+	for _, name := range names {
+		res = append(res, byName[name])
+	}
+	return res, nil
+}
+
+func collectWorkBuddyMCPCandidates(opts Options, report *Report) ([]mcpCandidate, error) {
 	byName := map[string]mcpCandidate{}
 
 	// 1. User custom MCP config: ~/.workbuddy/mcp.json

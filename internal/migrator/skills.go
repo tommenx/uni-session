@@ -15,48 +15,81 @@ import (
 )
 
 func (m *Migrator) migrateSkills(opts Options, redactEngine *redactor.Engine, report *Report) error {
-	skillsRoot := filepath.Join(opts.WorkBuddyRoot, "skills")
-	entries, err := os.ReadDir(skillsRoot)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return fmt.Errorf("migrator: read skills dir %s: %w", skillsRoot, err)
-	}
-	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+	skillRoots := skillRootsForHarness(opts)
+	seen := map[string]bool{}
 
-	for _, entry := range entries {
-		name := entry.Name()
-		// Skip dotfiles and hidden metadata (e.g., .disable_to_model_invocation_migration.json).
-		if strings.HasPrefix(name, ".") {
-			continue
-		}
-
-		srcPath := filepath.Join(skillsRoot, name)
-		dstPath := filepath.Join(opts.TargetSkillsDir, name)
-
-		if entry.IsDir() {
-			skillMD := filepath.Join(srcPath, "SKILL.md")
-			info, err := os.Stat(skillMD)
-			if err != nil || info.IsDir() {
+	for _, skillsRoot := range skillRoots {
+		entries, err := os.ReadDir(skillsRoot)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
 				continue
 			}
-			if err := migrateSkillDir(name, srcPath, dstPath, opts, redactEngine, report); err != nil {
+			return fmt.Errorf("migrator: read skills dir %s: %w", skillsRoot, err)
+		}
+		sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+
+		for _, entry := range entries {
+			name := entry.Name()
+			// Skip dotfiles and hidden metadata (e.g., .system, .disable_to_model_invocation_migration.json).
+			if strings.HasPrefix(name, ".") || seen[name] {
+				continue
+			}
+
+			srcPath := filepath.Join(skillsRoot, name)
+			info, statErr := os.Stat(srcPath)
+			if statErr != nil {
+				continue
+			}
+			dstPath := filepath.Join(opts.TargetSkillsDir, name)
+
+			if info.IsDir() {
+				skillMD := filepath.Join(srcPath, "SKILL.md")
+				mdInfo, err := os.Stat(skillMD)
+				if err != nil || mdInfo.IsDir() {
+					continue
+				}
+				seen[name] = true
+				if err := migrateSkillDir(name, srcPath, dstPath, opts, redactEngine, report); err != nil {
+					return err
+				}
+				continue
+			}
+
+			lower := strings.ToLower(name)
+			if strings.HasSuffix(lower, ".bak") || !strings.HasSuffix(lower, ".md") {
+				continue
+			}
+			seen[name] = true
+			if err := migrateSkillFile(name, srcPath, dstPath, opts, redactEngine, report); err != nil {
 				return err
 			}
-			continue
-		}
-
-		lower := strings.ToLower(name)
-		if strings.HasSuffix(lower, ".bak") || !strings.HasSuffix(lower, ".md") {
-			continue
-		}
-		if err := migrateSkillFile(name, srcPath, dstPath, opts, redactEngine, report); err != nil {
-			return err
 		}
 	}
 
 	return nil
+}
+
+func skillRootsForHarness(opts Options) []string {
+	var roots []string
+	switch opts.FromHarness {
+	case "codex":
+		roots = append(roots, filepath.Join(opts.CodexRoot, "skills"))
+		if opts.ProjectDir != "" {
+			roots = append(roots, filepath.Join(opts.ProjectDir, ".codex", "skills"))
+		}
+	case "agy":
+		roots = append(roots,
+			opts.AgentsSkillsRoot,
+			filepath.Join(opts.AGYRoot, "config", "skills"),
+			filepath.Join(opts.AGYRoot, "antigravity", "skills"),
+		)
+		if opts.ProjectDir != "" {
+			roots = append(roots, filepath.Join(opts.ProjectDir, ".agents", "skills"))
+		}
+	default:
+		roots = append(roots, filepath.Join(opts.WorkBuddyRoot, "skills"))
+	}
+	return roots
 }
 
 func migrateSkillDir(name, srcDir, dstDir string, opts Options, redactEngine *redactor.Engine, report *Report) error {

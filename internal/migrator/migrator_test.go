@@ -810,3 +810,145 @@ func TestDryRunRealLocalWorkBuddyIfPresent(t *testing.T) {
 	t.Logf("Real ~/.workbuddy DryRun summary: total_items=%d, mcp_items=%d, redacted=%d, warnings=%d, summary=%v",
 		len(rep.Items), mcpCount, rep.RedactedSecrets, len(rep.Warnings), rep.Summary)
 }
+
+func TestMigrateCodexAGYAndAllIdempotent(t *testing.T) {
+	tmp := t.TempDir()
+	wbRoot := filepath.Join(tmp, "workbuddy")
+	codexRoot := filepath.Join(tmp, "codex")
+	agyRoot := filepath.Join(tmp, "gemini")
+	agentsSkills := filepath.Join(tmp, "agents-skills")
+	projDir := filepath.Join(tmp, "project")
+
+	// 1. Seed WorkBuddy
+	mustWrite(t, filepath.Join(wbRoot, "USER.md"), "WorkBuddy user preference: prefer Go.")
+	mustWrite(t, filepath.Join(wbRoot, "mcp.json"), `{"mcpServers":{"wb-docs":{"command":"npx","args":["-y","wb-docs"]}}}`)
+
+	// 2. Seed Codex (AGENTS.md + config.toml with enabled & disabled MCP + secret + skill)
+	mustWrite(t, filepath.Join(codexRoot, "AGENTS.md"), "Codex rule: always run go test -race.")
+	codexSecret := "sk-ant-api03-CODEXSECRET1234567890codexsecret1234567890"
+	mustWrite(t, filepath.Join(codexRoot, "config.toml"), `
+model = "gpt-5.2-codex"
+
+[mcp_servers.node_repl]
+type = "stdio"
+command = "node"
+args = [
+  "-e",
+  "console.log(1)"
+]
+env = { OPENAI_API_KEY = "${OPENAI_API_KEY}", LEAKED = "`+codexSecret+`" }
+
+[mcp_servers.disabled_tool]
+command = "disabled-bin"
+enabled = false
+`)
+	mustWrite(t, filepath.Join(codexRoot, "skills", "codex-review", "SKILL.md"), "# Codex Review Skill\nCheck diffs carefully.\n")
+	mustWrite(t, filepath.Join(codexRoot, "skills", ".system", "SKILL.md"), "# Internal hidden skill should be skipped\n")
+
+	// 3. Seed AGY (GEMINI.md + 0-byte mcp_config.json + settings.json MCP + ~/.agents/skills)
+	mustWrite(t, filepath.Join(agyRoot, "GEMINI.md"), "AGY rule: answer concisely in Chinese.")
+	mustWrite(t, filepath.Join(agyRoot, "antigravity", "mcp_config.json"), "")
+	mustWrite(t, filepath.Join(agyRoot, "antigravity-cli", "settings.json"), `{"mcpServers":{"agy-search":{"url":"https://mcp.example.internal/sse"}}}`)
+	mustWrite(t, filepath.Join(agentsSkills, "lark-doc", "SKILL.md"), "# Lark Doc Skill\nRead docs.\n")
+
+	// Existing user CLAUDE.md
+	mustWrite(t, filepath.Join(projDir, "CLAUDE.md"), "# Handcrafted Project Rules\nDo not lose this line.\n")
+
+	opts := Options{
+		FromHarness:              "all",
+		WorkBuddyRoot:            wbRoot,
+		CodexRoot:                codexRoot,
+		AGYRoot:                  agyRoot,
+		AgentsSkillsRoot:         agentsSkills,
+		ProjectDir:               projDir,
+		IncludeRules:             true,
+		IncludeMCP:               true,
+		IncludeEnabledConnectors: true,
+		IncludeSkills:            true,
+		RedactSecrets:            true,
+		Overwrite:                false,
+		DryRun:                   false,
+	}
+
+	m := New()
+	rep1, err := m.Migrate(opts)
+	if err != nil {
+		t.Fatalf("Migrate(--from all) failed: %v", err)
+	}
+	if rep1.RedactedSecrets < 1 {
+		t.Fatalf("expected Codex TOML secret to be redacted, got %d", rep1.RedactedSecrets)
+	}
+
+	claudeMD1, err := os.ReadFile(filepath.Join(projDir, "CLAUDE.md"))
+	if err != nil {
+		t.Fatalf("read CLAUDE.md: %v", err)
+	}
+	mdStr := string(claudeMD1)
+	for _, want := range []string{
+		"Handcrafted Project Rules",
+		"migrated-from-workbuddy:start",
+		"migrated-from-codex:start",
+		"migrated-from-agy:start",
+		"prefer Go",
+		"always run go test -race",
+		"answer concisely in Chinese",
+	} {
+		if !strings.Contains(mdStr, want) {
+			t.Fatalf("CLAUDE.md missing %q:\n%s", want, mdStr)
+		}
+	}
+
+	// Verify .mcp.json merged all 3 enabled servers, skipped disabled_tool, redacted LEAKED, kept ${OPENAI_API_KEY}
+	mcpRaw, err := os.ReadFile(filepath.Join(projDir, ".mcp.json"))
+	if err != nil {
+		t.Fatalf("read .mcp.json: %v", err)
+	}
+	mcpStr := string(mcpRaw)
+	if strings.Contains(mcpStr, codexSecret) {
+		t.Fatalf("Codex TOML secret leaked into .mcp.json!")
+	}
+	if !strings.Contains(mcpStr, "${OPENAI_API_KEY}") {
+		t.Fatalf("expected ${OPENAI_API_KEY} placeholder preserved in .mcp.json: %s", mcpStr)
+	}
+	for _, srv := range []string{"wb-docs", "node_repl", "agy-search"} {
+		if !strings.Contains(mcpStr, `"`+srv+`"`) {
+			t.Fatalf("expected MCP server %q in .mcp.json: %s", srv, mcpStr)
+		}
+	}
+	if strings.Contains(mcpStr, "disabled_tool") {
+		t.Fatalf("disabled Codex MCP server should have been skipped: %s", mcpStr)
+	}
+
+	// Verify Skills copied (codex-review + lark-doc) and hidden .system skipped
+	if _, err := os.Stat(filepath.Join(projDir, ".claude", "skills", "codex-review", "SKILL.md")); err != nil {
+		t.Fatalf("expected codex-review skill migrated: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(projDir, ".claude", "skills", "lark-doc", "SKILL.md")); err != nil {
+		t.Fatalf("expected lark-doc skill migrated: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(projDir, ".claude", "skills", ".system")); !os.IsNotExist(err) {
+		t.Fatalf("hidden .system skill dir must not be migrated")
+	}
+
+	// Re-run Migrate(--from all) to verify 100% idempotency!
+	if _, err := m.Migrate(opts); err != nil {
+		t.Fatalf("second Migrate(--from all) failed: %v", err)
+	}
+	claudeMD2, err := os.ReadFile(filepath.Join(projDir, "CLAUDE.md"))
+	if err != nil {
+		t.Fatalf("read CLAUDE.md after 2nd run: %v", err)
+	}
+	if string(claudeMD1) != string(claudeMD2) {
+		t.Fatalf("CLAUDE.md not idempotent across --from all re-runs")
+	}
+}
+
+func mustWrite(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}

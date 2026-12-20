@@ -16,6 +16,21 @@ const (
 	EndMarker   = "<!-- uni-session:migrated-from-workbuddy:end -->"
 )
 
+func markersForHarness(harness string) (startMarker, endMarker, heading string) {
+	switch harness {
+	case "codex":
+		return "<!-- uni-session:migrated-from-codex:start -->",
+			"<!-- uni-session:migrated-from-codex:end -->",
+			"Codex CLI"
+	case "agy":
+		return "<!-- uni-session:migrated-from-agy:start -->",
+			"<!-- uni-session:migrated-from-agy:end -->",
+			"Antigravity (AGY)"
+	default:
+		return StartMarker, EndMarker, "WorkBuddy"
+	}
+}
+
 // Item categories reported in MigratedItem.Category.
 const (
 	CategoryRules  = "rules"
@@ -35,10 +50,13 @@ const (
 	ActionWouldMerge  = "would_merge"
 )
 
-// Options configures a one-click environment migration from WorkBuddy to Claude Code.
+// Options configures a one-click environment migration from WorkBuddy, Codex, AGY, or all into Claude Code.
 type Options struct {
-	FromHarness              string
+	FromHarness              string // "workbuddy" | "codex" | "agy" | "all"
 	WorkBuddyRoot            string
+	CodexRoot                string
+	AGYRoot                  string
+	AgentsSkillsRoot         string
 	ProjectDir               string
 	TargetClaudeMD           string
 	TargetMCPJSON            string
@@ -94,23 +112,58 @@ func New() *Migrator {
 	return &Migrator{}
 }
 
-// Migrate migrates Rules/Memory, MCP servers (user + enabled connectors), and Skills
-// from WorkBuddy into Claude Code target locations.
+// Migrate migrates Rules/Memory, MCP servers, and Skills from WorkBuddy, Codex CLI,
+// Antigravity (AGY), or all installed harnesses into Claude Code target locations.
 func (m *Migrator) Migrate(opts Options) (*Report, error) {
 	resolved, err := resolveOptions(opts)
 	if err != nil {
 		return nil, err
 	}
 
-	info, err := os.Stat(resolved.WorkBuddyRoot)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("migrator: workbuddy root does not exist: %s", resolved.WorkBuddyRoot)
-		}
-		return nil, fmt.Errorf("migrator: stat workbuddy root %s: %w", resolved.WorkBuddyRoot, err)
+	report := &Report{
+		FromHarness: resolved.FromHarness,
+		DryRun:      resolved.DryRun,
+		Items:       []MigratedItem{},
+		Summary:     map[string]int{},
 	}
-	if !info.IsDir() {
-		return nil, fmt.Errorf("migrator: workbuddy root is not a directory: %s", resolved.WorkBuddyRoot)
+
+	if resolved.FromHarness == "all" {
+		harnesses := []string{"workbuddy", "codex", "agy"}
+		ranAny := false
+		for _, h := range harnesses {
+			subOpts := resolved
+			subOpts.FromHarness = h
+			if !sourceRootExists(subOpts) {
+				continue
+			}
+			ranAny = true
+			subRep, err := m.migrateSingle(subOpts)
+			if err != nil {
+				return nil, err
+			}
+			report.Items = append(report.Items, subRep.Items...)
+			report.Warnings = append(report.Warnings, subRep.Warnings...)
+			report.RedactedSecrets += subRep.RedactedSecrets
+		}
+		if !ranAny {
+			return nil, errors.New("migrator: none of workbuddy, codex, or agy source directories exist")
+		}
+		for _, item := range report.Items {
+			report.Summary[item.Action]++
+		}
+		return report, nil
+	}
+
+	subRep, err := m.migrateSingle(resolved)
+	if err != nil {
+		return nil, err
+	}
+	return subRep, nil
+}
+
+func (m *Migrator) migrateSingle(resolved Options) (*Report, error) {
+	if err := validateSourceRoot(resolved); err != nil {
+		return nil, err
 	}
 
 	report := &Report{
@@ -147,13 +200,59 @@ func (m *Migrator) Migrate(opts Options) (*Report, error) {
 	return report, nil
 }
 
+func sourceRootForHarness(opts Options) (label, root string) {
+	switch opts.FromHarness {
+	case "codex":
+		return "codex", opts.CodexRoot
+	case "agy":
+		return "agy", opts.AGYRoot
+	default:
+		return "workbuddy", opts.WorkBuddyRoot
+	}
+}
+
+func sourceRootExists(opts Options) bool {
+	_, root := sourceRootForHarness(opts)
+	if info, err := os.Stat(root); err == nil && info.IsDir() {
+		return true
+	}
+	if opts.FromHarness == "agy" {
+		if info, err := os.Stat(opts.AgentsSkillsRoot); err == nil && info.IsDir() {
+			return true
+		}
+	}
+	return false
+}
+
+func validateSourceRoot(opts Options) error {
+	label, root := sourceRootForHarness(opts)
+	info, err := os.Stat(root)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			if opts.FromHarness == "agy" {
+				if sInfo, sErr := os.Stat(opts.AgentsSkillsRoot); sErr == nil && sInfo.IsDir() {
+					return nil
+				}
+			}
+			return fmt.Errorf("migrator: %s root does not exist: %s", label, root)
+		}
+		return fmt.Errorf("migrator: stat %s root %s: %w", label, root, err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("migrator: %s root is not a directory: %s", label, root)
+	}
+	return nil
+}
+
 func resolveOptions(opts Options) (Options, error) {
 	harness := strings.ToLower(strings.TrimSpace(opts.FromHarness))
 	if harness == "" {
 		harness = "workbuddy"
 	}
-	if harness != "workbuddy" {
-		return Options{}, fmt.Errorf("migrator: unsupported source harness %q (only \"workbuddy\" is supported)", opts.FromHarness)
+	switch harness {
+	case "workbuddy", "codex", "agy", "all":
+	default:
+		return Options{}, fmt.Errorf("migrator: unsupported source harness %q (supported: workbuddy, codex, agy, all)", opts.FromHarness)
 	}
 	opts.FromHarness = harness
 
@@ -167,27 +266,30 @@ func resolveOptions(opts Options) (Options, error) {
 		opts.RedactSecrets = true
 	}
 
-	needHome := strings.TrimSpace(opts.WorkBuddyRoot) == "" ||
-		strings.HasPrefix(strings.TrimSpace(opts.WorkBuddyRoot), "~") ||
-		strings.HasPrefix(strings.TrimSpace(opts.ProjectDir), "~") ||
-		strings.HasPrefix(strings.TrimSpace(opts.TargetClaudeMD), "~") ||
-		strings.HasPrefix(strings.TrimSpace(opts.TargetMCPJSON), "~") ||
-		strings.HasPrefix(strings.TrimSpace(opts.TargetSkillsDir), "~") ||
-		(strings.TrimSpace(opts.ProjectDir) == "" && (strings.TrimSpace(opts.TargetClaudeMD) == "" || strings.TrimSpace(opts.TargetMCPJSON) == "" || strings.TrimSpace(opts.TargetSkillsDir) == ""))
-
-	var home string
-	if needHome {
-		var err error
-		home, err = os.UserHomeDir()
-		if err != nil {
-			return Options{}, fmt.Errorf("migrator: resolve home directory: %w", err)
-		}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return Options{}, fmt.Errorf("migrator: resolve home directory: %w", err)
 	}
 
 	if strings.TrimSpace(opts.WorkBuddyRoot) == "" {
 		opts.WorkBuddyRoot = filepath.Join(home, ".workbuddy")
 	} else {
 		opts.WorkBuddyRoot = expandHome(opts.WorkBuddyRoot, home)
+	}
+	if strings.TrimSpace(opts.CodexRoot) == "" {
+		opts.CodexRoot = filepath.Join(home, ".codex")
+	} else {
+		opts.CodexRoot = expandHome(opts.CodexRoot, home)
+	}
+	if strings.TrimSpace(opts.AGYRoot) == "" {
+		opts.AGYRoot = filepath.Join(home, ".gemini")
+	} else {
+		opts.AGYRoot = expandHome(opts.AGYRoot, home)
+	}
+	if strings.TrimSpace(opts.AgentsSkillsRoot) == "" {
+		opts.AgentsSkillsRoot = filepath.Join(home, ".agents", "skills")
+	} else {
+		opts.AgentsSkillsRoot = expandHome(opts.AgentsSkillsRoot, home)
 	}
 
 	if strings.TrimSpace(opts.ProjectDir) != "" {

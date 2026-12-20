@@ -70,7 +70,7 @@ Usage:
   uni-session import <session-id-or-path> --to cc [flags]
   uni-session import --from-cwd <dir> --to cc [--limit 5] [--target-cwd <dir>] [flags]
   uni-session hydrate <bundle.usession> --target-cwd <dir> [flags]
-  uni-session migrate-env --from workbuddy [flags]
+  uni-session migrate-env --from workbuddy|codex|agy|all [flags]
   uni-session serve --bundles <dir> [--static web/dist] [--addr 127.0.0.1:8787]
   uni-session verify-bundle <bundle-dir>
   uni-session version`)
@@ -394,8 +394,11 @@ func runVerifyBundle(args []string) error {
 func runMigrateEnv(args []string) error {
 	fs := flag.NewFlagSet("migrate-env", flag.ContinueOnError)
 	defaults := migrator.DefaultOptions()
-	from := fs.String("from", defaults.FromHarness, "source harness (currently supports workbuddy)")
+	from := fs.String("from", defaults.FromHarness, "source harness: workbuddy|codex|agy|all")
 	wbRoot := fs.String("workbuddy-root", "", "override WorkBuddy root directory (default ~/.workbuddy)")
+	codexRoot := fs.String("codex-root", "", "override Codex root directory (default ~/.codex)")
+	agyRoot := fs.String("agy-root", "", "override AGY/Gemini root directory (default ~/.gemini)")
+	agentsSkillsRoot := fs.String("agents-skills-root", "", "override shared agents skills dir (default ~/.agents/skills)")
 	projectDir := fs.String("project", "", "target project directory (writes project-level CLAUDE.md / .mcp.json / .claude/skills)")
 	claudeMD := fs.String("claude-md", "", "override target CLAUDE.md path")
 	mcpJSON := fs.String("mcp-json", "", "override target .mcp.json path")
@@ -403,7 +406,7 @@ func runMigrateEnv(args []string) error {
 	includeRules := fs.Bool("rules", true, "migrate rules and memory into CLAUDE.md")
 	includeMCP := fs.Bool("mcp", true, "migrate MCP server definitions")
 	includeConnectors := fs.Bool("connectors", true, "include enabled-only WorkBuddy connectors")
-	includeSkills := fs.Bool("skills", true, "migrate custom WorkBuddy skills")
+	includeSkills := fs.Bool("skills", true, "migrate custom skills")
 	redact := fs.Bool("redact", true, "redact hardcoded plaintext secrets (preserves ${ENV_VAR})")
 	overwrite := fs.Bool("overwrite", false, "overwrite existing CC MCP servers / skills on collision")
 	dryRun := fs.Bool("dry-run", false, "preview migration plan without writing any files")
@@ -415,6 +418,9 @@ func runMigrateEnv(args []string) error {
 	opts := migrator.Options{
 		FromHarness:              *from,
 		WorkBuddyRoot:            *wbRoot,
+		CodexRoot:                *codexRoot,
+		AGYRoot:                  *agyRoot,
+		AgentsSkillsRoot:         *agentsSkillsRoot,
 		ProjectDir:               *projectDir,
 		TargetClaudeMD:           *claudeMD,
 		TargetMCPJSON:            *mcpJSON,

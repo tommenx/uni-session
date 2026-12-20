@@ -125,26 +125,34 @@ claude --resume <new-uuid>
 
 ---
 
-### 场景 4：WorkBuddy 老用户个人环境“一键搬家”（`migrate-env`）
+### 场景 4：多源个人环境“一键搬家”（`migrate-env`，支持 WorkBuddy / Codex / AGY / All）
 
-将 WorkBuddy 的个人规则、记忆、用户自定义 MCP、已启用连接器与自定义 Skills 无损迁入 Claude Code：
+支持将 **WorkBuddy、Codex CLI、Antigravity (AGY)** 的个人规则、记忆、已启用 MCP 与自定义 Skills 无损迁入 Claude Code（也支持 `--from all` 一次性汇总三源）：
 
-- **Rules / Memory**：读取 `~/.workbuddy/{USER.md,SOUL.md,IDENTITY.md,BOOTSTRAP.md}`、`memory/*_memory.md` 与项目内 `AGENTS.md`，使用标记块 `<!-- uni-session:migrated-from-workbuddy:start/end -->` **幂等写入** `CLAUDE.md`（不破坏原有手写内容，重复执行零重复）。
-- **MCP Servers**：合并 `~/.workbuddy/mcp.json` 及 `connector-states.v3.json` 中**明确已启用**的连接器（自动过滤掉未启用的数百个商城插件），非破坏合并至 `.mcp.json`。
+| 源产品 (`--from`) | Rules / Memory 源路径 | MCP 源路径 | Skills 源路径 |
+| :--- | :--- | :--- | :--- |
+| **`workbuddy`** | `~/.workbuddy/{USER,SOUL,IDENTITY,BOOTSTRAP}.md`、`memory/*_memory.md`、项目 `AGENTS.md` & `.workbuddy/rules/*.md` | `~/.workbuddy/mcp.json` + `connector-states.v3.json` 中**已启用**连接器（自动过滤未启用商城插件） | `~/.workbuddy/skills/` |
+| **`codex`** | `~/.codex/AGENTS.md`、项目 `AGENTS.md` | `~/.codex/config.toml` 中 `[mcp_servers.*]`（自动跳过 `enabled = false`） | `~/.codex/skills/`、项目 `.codex/skills/` |
+| **`agy`** | `~/.gemini/GEMINI.md`、`antigravity*/GEMINI.md`、项目 `GEMINI.md` | `~/.gemini/antigravity*/mcp_config.json`、`settings.json` 中的 `mcpServers` | `~/.agents/skills/`、`~/.gemini/config/skills/`、项目 `.agents/skills/` |
+| **`all`** | 按源分独立标记块（`migrated-from-workbuddy/codex/agy`）幂等合并进 `CLAUDE.md`，互不覆盖 | 全部有效且已启用 MCP 非破坏合并至 `.mcp.json` | 合并复制至 `.claude/skills/`（跳过隐藏目录与已有同名技能） |
+
 - **密钥保护**：默认对迁移配置中的硬编码明文密钥做脱敏并给出告警，同时完整保留 `${ENV_VAR}` 环境变量引用。
 
 ```bash
 # 1. 强烈建议先预览迁移计划（零写入）
 ./bin/uni-session migrate-env --from workbuddy --project /path/to/your/repo --dry-run
+./bin/uni-session migrate-env --from codex     --project /path/to/your/repo --dry-run
+./bin/uni-session migrate-env --from agy       --project /path/to/your/repo --dry-run
+./bin/uni-session migrate-env --from all       --project /path/to/your/repo --dry-run
 
 # 2. 正式执行项目级搬家（写入 repo/CLAUDE.md、repo/.mcp.json、repo/.claude/skills/）
-./bin/uni-session migrate-env --from workbuddy --project /path/to/your/repo
+./bin/uni-session migrate-env --from all --project /path/to/your/repo
 
 # 3. 全局级搬家（不传 --project 时写入 ~/.claude/CLAUDE.md、~/.claude/mcp.json、~/.claude/skills/）
-./bin/uni-session migrate-env --from workbuddy
+./bin/uni-session migrate-env --from all
 
-# 4. 可选细粒度开关（例如只迁 Rules，不迁连接器；或强制覆盖同名 MCP）
-./bin/uni-session migrate-env --from workbuddy --project /path/to/repo --connectors=false --overwrite=true
+# 4. 细粒度开关（例如只迁 Rules，不迁 MCP/Skills）
+./bin/uni-session migrate-env --from all --project /path/to/repo --mcp=false --skills=false
 ```
 
 ---
@@ -220,7 +228,7 @@ claude --resume <new-uuid>
 | `inspect` | 解析并预演脱敏与 Handoff | `--source <源>`、`--redact=true\|false`、`--high-entropy=true\|false`、`--json` |
 | `import` | 单条或按工作区导入 CC | `<id\|path>` 或 `--from-cwd <目录>`、`--to cc`、`--target-cwd <目标目录>`、`--compact=true\|false`、`--recent-turns 3`、`--max-recent-tokens 8000`、`--compact-mode rule\|llm`、`--bundle-out <目录>`、`--redact=true\|false`、`--check-drift=true\|false`、`--dry-run`、`--json` |
 | `hydrate` | 云端/异机从 `.usession` 包水合 CC | `<bundle.usession>`、`--target-cwd <目录>`、`--compact=true\|false`、`--recompact`、`--compact-mode rule\|llm`、`--check-drift=true\|false`、`--dry-run`、`--json` |
-| `migrate-env` | WorkBuddy 环境配置一键搬家 | `--from workbuddy`、`--project <目录>`、`--rules=true`、`--mcp=true`、`--connectors=true`、`--skills=true`、`--redact=true`、`--overwrite=false`、`--dry-run`、`--json` |
+| `migrate-env` | WorkBuddy/Codex/AGY 环境一键搬家 | `--from workbuddy\|codex\|agy\|all`、`--project <目录>`、`--rules=true`、`--mcp=true`、`--connectors=true`、`--skills=true`、`--redact=true`、`--overwrite=false`、`--dry-run`、`--json` |
 | `serve` | 启动本地双轨回放 Web UI | `--bundles <目录>`、`--static <web/dist>`、`--addr 127.0.0.1:8787` |
 | `verify-bundle` | 校验 `.usession` 包合法性 | `<bundle.usession>` |
 
